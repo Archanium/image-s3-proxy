@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"image-proxy/internal/accesslog"
 	"image-proxy/internal/flight"
+	"image-proxy/internal/limiter"
 	"image-proxy/internal/negcache"
 	"image-proxy/internal/types"
 	"image-proxy/internal/urlsign"
@@ -129,6 +130,41 @@ type Server struct {
 
 	// notFoundMaxAge is the Cache-Control max-age, in seconds, on 404s.
 	notFoundMaxAge int
+
+	// limiter bounds concurrent resizes across HTTP and the worker (see
+	// resize). Nil means unlimited.
+	limiter *limiter.Limiter
+
+	// Prewarm batches wait in batchQueue and run on workerBatches
+	// goroutines, started on the first trigger. A full queue answers 503.
+	workerQueueSize int
+	workerBatches   int
+	batchQueue      chan worker.BatchRequest
+	startWorkers    sync.Once
+}
+
+// Defaults for the prewarm batch queue.
+const (
+	DefaultWorkerQueueSize = 100
+	DefaultWorkerBatches   = 2
+)
+
+// SetResizeLimiter bounds concurrent resizes, shared by HTTP requests and
+// the prewarm worker. Nil means unlimited.
+func (s *Server) SetResizeLimiter(l *limiter.Limiter) {
+	s.limiter = l
+	s.worker.SetLimiter(l)
+}
+
+// SetWorkerQueue sets how many prewarm batches may wait (size) and how
+// many run at once (batches). Must be called before the first trigger.
+func (s *Server) SetWorkerQueue(size, batches int) {
+	if size >= 0 {
+		s.workerQueueSize = size
+	}
+	if batches >= 1 {
+		s.workerBatches = batches
+	}
 }
 
 // sharedResizeTimeout bounds one shared resize run (lookup, resize and
@@ -207,14 +243,16 @@ func NewServer(s3Client types.S3Client, resizer types.Resizer, sizes [][]int, fo
 // dual-writes when the mode dictates it.
 func NewServerWithMode(originClient, cacheClient types.S3Client, mode CacheMode, resizer types.Resizer, sizes [][]int, format string) *Server {
 	return &Server{
-		originClient:   originClient,
-		cacheClient:    cacheClient,
-		resizer:        resizer,
-		worker:         worker.NewWorker(originClient, cacheClient, resizer, sizes, format, false),
-		mode:           mode,
-		maxDimension:   DefaultMaxDimension,
-		backfillSlots:  make(chan struct{}, defaultBackfillSlots),
-		notFoundMaxAge: DefaultNotFoundMaxAge,
+		originClient:    originClient,
+		cacheClient:     cacheClient,
+		resizer:         resizer,
+		worker:          worker.NewWorker(originClient, cacheClient, resizer, sizes, format, false),
+		mode:            mode,
+		maxDimension:    DefaultMaxDimension,
+		backfillSlots:   make(chan struct{}, defaultBackfillSlots),
+		notFoundMaxAge:  DefaultNotFoundMaxAge,
+		workerQueueSize: DefaultWorkerQueueSize,
+		workerBatches:   DefaultWorkerBatches,
 	}
 }
 
@@ -510,14 +548,7 @@ func (s *Server) resizeFromOriginal(ctx context.Context, key string, keysToTry [
 		return resizeResult{status: http.StatusNotFound, errMsg: "Original not found", missing: true}
 	}
 
-	// Resize
-	var resizedData []byte
-	var contentType string
-	err = s.time(ctx, "resize", func() error {
-		var e error
-		resizedData, contentType, e = s.resizer.Resize(data, opts)
-		return e
-	})
+	resizedData, contentType, err := s.resize(ctx, data, opts)
 	if err != nil {
 		log.Printf("Resize error: %v", err)
 		return resizeResult{status: http.StatusInternalServerError, errMsg: "Resize error"}
@@ -538,7 +569,9 @@ func (s *Server) httpError(w http.ResponseWriter, error string, code int) {
 	case http.StatusNotFound:
 		maxAge = s.notFoundMaxAge
 	case http.StatusServiceUnavailable:
-		w.Header().Set("Retry-After", "30")
+		if w.Header().Get("Retry-After") == "" {
+			w.Header().Set("Retry-After", "30")
+		}
 	}
 	w.Header().Set("Cache-Control", "max-age="+strconv.Itoa(maxAge))
 	http.Error(w, error, code)
@@ -719,15 +752,57 @@ func (s *Server) handleWorkerTrigger(w http.ResponseWriter, r *http.Request) {
 		Formats:  payload.Formats,
 	}
 
-	go func() {
-		ctx := context.Background()
-		if err := s.worker.ProcessBatch(ctx, req); err != nil {
-			log.Printf("Worker processing error for batch clientId=%s: %v", req.ClientID, err)
-		}
-	}()
+	// Queue the batch rather than start it: an unbounded goroutine per
+	// trigger let a burst of triggers resize on every core at once. When
+	// the queue is full the caller is told to retry later; Dreamshop does
+	// not mark a rejected batch as dispatched, so it is sent again.
+	s.startWorkers.Do(s.runBatchWorkers)
+	select {
+	case s.batchQueue <- req:
+	default:
+		log.Printf("Worker queue full (%d batches waiting), rejecting batch clientId=%s", cap(s.batchQueue), req.ClientID)
+		w.Header().Set("Retry-After", "60")
+		s.httpError(w, "Worker queue full", http.StatusServiceUnavailable)
+		return
+	}
 
 	w.WriteHeader(http.StatusAccepted)
 	w.Write([]byte("Accepted"))
+}
+
+// runBatchWorkers creates the batch queue and starts the goroutines that
+// drain it. Runs once, on the first trigger.
+func (s *Server) runBatchWorkers() {
+	s.batchQueue = make(chan worker.BatchRequest, s.workerQueueSize)
+	for i := 0; i < s.workerBatches; i++ {
+		go func() {
+			for req := range s.batchQueue {
+				if err := s.worker.ProcessBatch(context.Background(), req); err != nil {
+					log.Printf("Worker processing error for batch clientId=%s: %v", req.ClientID, err)
+				}
+			}
+		}()
+	}
+}
+
+// resize runs one resize for an HTTP request under the shared limiter.
+// The time spent waiting for a slot is logged as resize_wait_ms and is
+// not part of the "resize" phase.
+func (s *Server) resize(ctx context.Context, data []byte, opts types.ImageOptions) ([]byte, string, error) {
+	release, wait, err := s.limiter.AcquireHTTP(ctx)
+	accesslog.StatsFromContext(ctx).AddResizeWait(wait)
+	if err != nil {
+		return nil, "", err
+	}
+	defer release()
+	var out []byte
+	var contentType string
+	err = s.time(ctx, "resize", func() error {
+		var e error
+		out, contentType, e = s.resizer.Resize(data, opts)
+		return e
+	})
+	return out, contentType, err
 }
 
 func (s *Server) getNormalizedKey(groups map[string]string, regexType int) string {

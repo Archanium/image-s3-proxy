@@ -86,6 +86,7 @@ func Middleware(next http.Handler, logger *Logger, upstreamHost string) http.Han
 			VariantHit:      stats.VariantHit,
 			NegativeHit:     stats.NegativeHit,
 			FlightShared:    stats.FlightShared,
+			ResizeWaitMs:    math.Round(float64(stats.ResizeWait.Microseconds())/100) / 10,
 		}
 		logger.Emit(entry)
 	})

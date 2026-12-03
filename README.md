@@ -140,8 +140,15 @@ Worker (bulk pre-resize defaults):
 - `SIZES` — JSON array of target sizes (e.g. `[[150,210],[240,0]]`). Defaults to a predefined list of 33. Used as the fallback when a trigger payload omits `sizes`.
 - `FORMAT` — historically the env-wide target format. **No longer used by the trigger** — the new payload requires `formats` explicitly. Kept as a field on the worker struct in case future internal callers need a default.
 
+Resize limits:
+- `RESIZE_CONCURRENCY` — how many resizes may run at once, HTTP requests and the prewarm worker together. Defaults to the CPUs the process may use: the cgroup v2 CPU limit (`cpu.max`, rounded up) when one is set, otherwise `GOMAXPROCS`. `0` disables the limit. Time a request spends waiting for a slot is logged as `resize_wait_ms`.
+- `WORKER_RESIZE_CONCURRENCY` — the prewarm worker's share of those slots. Defaults to half (at least 1). The remaining slots are only ever used by HTTP requests, so prewarming can slow page images down but never starve them.
+- `WORKER_QUEUE_SIZE` — how many prewarm batches may wait. Defaults to `100`. A trigger that finds the queue full gets `503` with `Retry-After: 60`.
+- `WORKER_BATCH_CONCURRENCY` — how many batches run at once. Defaults to `2`; they share the worker's resize slots.
+
 libvips tuning:
-- `VIPS_CONCURRENCY`, `VIPS_MAX_CACHE_MEM`, `VIPS_MAX_CACHE_SIZE`.
+- `VIPS_CONCURRENCY` — libvips threads per operation. Unset, libvips uses one per core it can see, which inside a container is every core on the node. Each running resize uses up to this many, so the CPU a pod can use is roughly `RESIZE_CONCURRENCY × VIPS_CONCURRENCY`; with a CPU limit, set it low (1–2).
+- `VIPS_MAX_CACHE_MEM`, `VIPS_MAX_CACHE_SIZE`.
 
 Debug:
 - `DEBUG=true` — enables libvips logging.
@@ -333,9 +340,12 @@ must not contain characters requiring percent-encoding.
 
 ## Worker trigger
 
-`POST /_/worker/trigger` dispatches a bulk pre-resize batch to a detached
-goroutine and returns `202 Accepted` immediately. The response is observable
-before the batch starts.
+`POST /_/worker/trigger` queues a bulk pre-resize batch and returns
+`202 Accepted` immediately. The response is observable before the batch
+starts. Batches run `WORKER_BATCH_CONCURRENCY` at a time; when
+`WORKER_QUEUE_SIZE` batches are already waiting the trigger answers
+`503 Service Unavailable` with `Retry-After: 60`, and the caller should send
+the batch again later.
 
 Payload:
 
@@ -440,7 +450,7 @@ before the fallback phases existed, add `s3-get-fallback*` and
 dropped by exactly that amount. Future phase names added via
   `s.time(ctx, "...", ...)` flow through automatically.
 
-Nine flat keys after `timings` say why a request took the time it did. They
+Ten flat keys after `timings` say why a request took the time it did. They
 are present on every line (zero or empty when the request did not touch S3):
 
 | Key | Meaning |
@@ -454,6 +464,7 @@ are present on every line (zero or empty when the request did not touch S3):
 | `variant_hit` | where the variant came from: `r2` (cache bucket), `origin`, or `miss` (went on to resize). Empty when no stored variant was looked up: a URL that matches no route, a `/_p/` passthrough, the worker trigger |
 | `negative_hit` | `true` when the `404` came from the negative cache, without looking up the original |
 | `flight_shared` | `true` when the request waited for another request's identical resize; its S3 counters are then zero |
+| `resize_wait_ms` | milliseconds the request waited for a resize slot (see `RESIZE_CONCURRENCY`); not part of any phase |
 
 ### Worker batch log
 
@@ -464,14 +475,14 @@ it finishes, told apart from access-log lines by `"type":"worker"`:
 {"@timestamp":"…","type":"worker","batch_id":"…","client_id":"39","version":3,
  "images":2,"images_failed":0,"outputs":4,"outputs_saved":3,"outputs_skipped":1,
  "outputs_failed":0,"resize_s":1.204,"s3_get_s":0.091,"s3_head_s":0.040,
- "s3_put_s":0.310,"duration_s":1.652}
+ "s3_put_s":0.310,"resize_wait_ms":12.5,"duration_s":1.652}
 ```
 
 `batch_id` is the trigger request's correlation id (`extra.correlationId` on
 its access-log line). `images` and `outputs` (images × sizes × formats) are
 what the batch asked for; the other counters say what became of them. The
 `*_s` fields are summed per phase in seconds; `s3_head_s` is the skip-existing
-check.
+check. `resize_wait_ms` is the time spent waiting for the worker's resize slots.
 
 `Server-Timing` response header uses milliseconds (per W3C); the JSON log uses
 seconds (consistent with `request.time` and `upstream.responseTime`). Different

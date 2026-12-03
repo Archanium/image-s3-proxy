@@ -141,14 +141,9 @@ func (s *Server) handleParams(w http.ResponseWriter, r *http.Request, key string
 		return
 	}
 
-	var resized []byte
-	err = s.time(ctx, "resize", func() error {
-		var e error
-		resized, contentType, e = s.resizer.Resize(data, types.ImageOptions{
-			Format:     src.format,
-			Processing: &opts,
-		})
-		return e
+	resized, contentType, err := s.resize(ctx, data, types.ImageOptions{
+		Format:     src.format,
+		Processing: &opts,
 	})
 	if err != nil {
 		log.Printf("param route: resize error for %s: %v", key, err)

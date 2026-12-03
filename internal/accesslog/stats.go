@@ -3,6 +3,7 @@ package accesslog
 import (
 	"context"
 	"sync"
+	"time"
 )
 
 // S3GetOutcome classifies one S3 GetObject call for the access log.
@@ -48,6 +49,7 @@ type Stats struct {
 	variantHit      string
 	negativeHit     bool
 	flightShared    bool
+	resizeWait      time.Duration
 }
 
 // NewStats returns an empty Stats.
@@ -136,6 +138,16 @@ func (s *Stats) SetFlightShared() {
 	s.flightShared = true
 }
 
+// AddResizeWait adds time spent waiting for a resize slot.
+func (s *Stats) AddResizeWait(d time.Duration) {
+	if s == nil || d <= 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.resizeWait += d
+}
+
 // StatsSnapshot is a copy of the counters, safe to read without locking.
 type StatsSnapshot struct {
 	S3GetCount      int
@@ -147,6 +159,7 @@ type StatsSnapshot struct {
 	VariantHit      string
 	NegativeHit     bool
 	FlightShared    bool
+	ResizeWait      time.Duration
 }
 
 // Snapshot returns a copy of the current counters.
@@ -166,6 +179,7 @@ func (s *Stats) Snapshot() StatsSnapshot {
 		VariantHit:      s.variantHit,
 		NegativeHit:     s.negativeHit,
 		FlightShared:    s.flightShared,
+		ResizeWait:      s.resizeWait,
 	}
 }
 
