@@ -141,9 +141,10 @@ Worker (bulk pre-resize defaults):
 - `FORMAT` — historically the env-wide target format. **No longer used by the trigger** — the new payload requires `formats` explicitly. Kept as a field on the worker struct in case future internal callers need a default.
 
 Resize limits:
-- `RESIZE_CONCURRENCY` — how many resizes may run at once, HTTP requests and the prewarm worker together. Defaults to the CPUs the process may use: the cgroup v2 CPU limit (`cpu.max`, rounded up) when one is set, otherwise `GOMAXPROCS`. `0` disables the limit. Time a request spends waiting for a slot is logged as `resize_wait_ms`.
-- `WORKER_RESIZE_CONCURRENCY` — the prewarm worker's share of those slots. Defaults to half (at least 1). The remaining slots are only ever used by HTTP requests, so prewarming can slow page images down but never starve them.
-- `WORKER_QUEUE_SIZE` — how many prewarm batches may wait. Defaults to `100`. A trigger that finds the queue full gets `503` with `Retry-After: 60`.
+- `RESIZE_CONCURRENCY` — how many resizes may run at once, HTTP requests and the prewarm worker together. Defaults to the CPUs the process may use: the cgroup v2 CPU limit (`cpu.max`, rounded up) when one is set, otherwise `GOMAXPROCS` — which in a container without a CPU limit is **every core of the host**. So on a pod without a CPU limit the default bounds nothing useful: set `RESIZE_CONCURRENCY` and `VIPS_CONCURRENCY` explicitly. `0` disables the limit. Time a request spends waiting for a slot is logged as `resize_wait_ms`.
+- `RESIZE_WAIT_TIMEOUT` — how long an HTTP resize waits for a slot before the request gets `503` with `Retry-After`. Defaults to `30s`; `0` waits as long as the request lasts. On the `/_p/` route a client that disconnects while waiting is logged with status `499`, not as an error.
+- `WORKER_RESIZE_CONCURRENCY` — the prewarm worker's share of those slots. Defaults to half (at least 1). The remaining slots are only ever used by HTTP requests, so prewarming can slow page images down but never starve them. With `RESIZE_CONCURRENCY=2` the default is already 1, so setting it changes nothing.
+- `WORKER_QUEUE_OUTPUTS` — how many outputs (images × sizes × formats) prewarm batches waiting in the queue may add up to. Defaults to `20000`. A trigger that would go beyond it gets `503` with `Retry-After: 60`; a batch is always accepted into an empty queue, however large. The queue lives in memory: batches waiting in it, or running, are lost when the pod restarts (a deploy), and their variants are then rendered on first request instead.
 - `WORKER_BATCH_CONCURRENCY` — how many batches run at once. Defaults to `2`; they share the worker's resize slots.
 
 libvips tuning:
@@ -342,10 +343,11 @@ must not contain characters requiring percent-encoding.
 
 `POST /_/worker/trigger` queues a bulk pre-resize batch and returns
 `202 Accepted` immediately. The response is observable before the batch
-starts. Batches run `WORKER_BATCH_CONCURRENCY` at a time; when
-`WORKER_QUEUE_SIZE` batches are already waiting the trigger answers
-`503 Service Unavailable` with `Retry-After: 60`, and the caller should send
-the batch again later.
+starts. Batches run `WORKER_BATCH_CONCURRENCY` at a time; when the queue
+already holds `WORKER_QUEUE_OUTPUTS` outputs the trigger answers
+`503 Service Unavailable` with `Retry-After: 60`. The proxy does not keep
+rejected batches; the caller has to send them again if it wants them
+prewarmed.
 
 Payload:
 

@@ -31,6 +31,11 @@ type Worker struct {
 	limiter *limiter.Limiter
 }
 
+// DefaultSizeCount is how many sizes a batch without its own sizes makes.
+func (w *Worker) DefaultSizeCount() int {
+	return len(w.sizes)
+}
+
 // SetLimiter makes every resize wait for a worker slot in l.
 func (w *Worker) SetLimiter(l *limiter.Limiter) {
 	w.limiter = l
@@ -240,12 +245,14 @@ func (w *Worker) processOutput(ctx context.Context, st *batchStats, data []byte,
 	}
 	var resizedData []byte
 	var contentType string
-	err = st.track(&st.resize, func() error {
-		var e error
-		resizedData, contentType, e = w.resizer.Resize(data, opts)
-		return e
-	})
-	release()
+	err = func() error {
+		defer release() // freed even if the resize panics
+		return st.track(&st.resize, func() error {
+			var e error
+			resizedData, contentType, e = w.resizer.Resize(data, opts)
+			return e
+		})
+	}()
 	if err != nil {
 		log.Printf("Worker: resize %s @ %dx%d.%s failed: %v", origFilename, width, height, format, err)
 		st.failed++

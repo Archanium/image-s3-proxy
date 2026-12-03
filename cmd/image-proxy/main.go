@@ -176,8 +176,9 @@ func main() {
 	srv.SetNotFoundMaxAge(envInt("NOT_FOUND_MAX_AGE", server.DefaultNotFoundMaxAge))
 
 	// RESIZE_CONCURRENCY bounds resizes running at once, HTTP and prewarm
-	// together; it defaults to the CPUs this process may use (the cgroup
-	// limit when set). WORKER_RESIZE_CONCURRENCY is the prewarm worker's
+	// together; it defaults to the CPUs this process may use: the cgroup
+	// limit when set, otherwise every core of the host. Without a CPU limit
+	// on the pod, set it (and VIPS_CONCURRENCY) explicitly. WORKER_RESIZE_CONCURRENCY is the prewarm worker's
 	// share of those slots (default half), so HTTP always has the rest.
 	resizeSlots := envInt("RESIZE_CONCURRENCY", limiter.CPUs())
 	workerSlots := envInt("WORKER_RESIZE_CONCURRENCY", limiter.DefaultWorkerShare(resizeSlots))
@@ -188,12 +189,14 @@ func main() {
 		log.Printf("resize limit: DISABLED (RESIZE_CONCURRENCY=0)")
 	}
 
-	// Prewarm batches queue up (WORKER_QUEUE_SIZE) and run a few at a time
-	// (WORKER_BATCH_CONCURRENCY); a full queue answers 503.
+	// Prewarm batches queue up to WORKER_QUEUE_OUTPUTS outputs and run a
+	// few at a time (WORKER_BATCH_CONCURRENCY); a full queue answers 503.
+	// An HTTP resize waits at most RESIZE_WAIT_TIMEOUT for a slot.
 	srv.SetWorkerQueue(
-		envInt("WORKER_QUEUE_SIZE", server.DefaultWorkerQueueSize),
+		envInt("WORKER_QUEUE_OUTPUTS", server.DefaultWorkerQueueOutputs),
 		envInt("WORKER_BATCH_CONCURRENCY", server.DefaultWorkerBatches),
 	)
+	srv.SetResizeWaitTimeout(envDuration("RESIZE_WAIT_TIMEOUT", server.DefaultResizeWaitTimeout))
 
 	// Optional bearer-token auth on POST /_/worker/trigger. When the env
 	// var is unset or empty, the trigger endpoint stays unauthenticated

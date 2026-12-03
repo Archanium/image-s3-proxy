@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
@@ -136,18 +137,44 @@ type Server struct {
 	limiter *limiter.Limiter
 
 	// Prewarm batches wait in batchQueue and run on workerBatches
-	// goroutines, started on the first trigger. A full queue answers 503.
-	workerQueueSize int
-	workerBatches   int
-	batchQueue      chan worker.BatchRequest
-	startWorkers    sync.Once
+	// goroutines, started on the first trigger. The queue is bounded by
+	// the outputs (images × sizes × formats) waiting in it, since batches
+	// vary a lot in size; a trigger that would exceed workerQueueOutputs
+	// answers 503. The queue lives in memory and is lost on restart.
+	workerQueueOutputs int
+	workerBatches      int
+	batchQueue         chan queuedBatch
+	queuedOutputs      int64
+	startWorkers       sync.Once
+
+	// resizeWaitTimeout bounds how long an HTTP resize waits for a slot
+	// before the request is answered 503.
+	resizeWaitTimeout time.Duration
 }
 
-// Defaults for the prewarm batch queue.
+// queuedBatch is a batch waiting in the prewarm queue, with its size in
+// outputs.
+type queuedBatch struct {
+	req     worker.BatchRequest
+	outputs int64
+}
+
+// Defaults for the prewarm batch queue and resize slots.
 const (
-	DefaultWorkerQueueSize = 100
-	DefaultWorkerBatches   = 2
+	DefaultWorkerQueueOutputs = 20000
+	DefaultWorkerBatches      = 2
+	DefaultResizeWaitTimeout  = 30 * time.Second
+
+	// maxQueuedBatches caps the channel itself; the outputs bound is the
+	// one that matters.
+	maxQueuedBatches = 10000
 )
+
+// SetResizeWaitTimeout overrides DefaultResizeWaitTimeout. Zero waits as
+// long as the request lasts.
+func (s *Server) SetResizeWaitTimeout(d time.Duration) {
+	s.resizeWaitTimeout = d
+}
 
 // SetResizeLimiter bounds concurrent resizes, shared by HTTP requests and
 // the prewarm worker. Nil means unlimited.
@@ -156,11 +183,13 @@ func (s *Server) SetResizeLimiter(l *limiter.Limiter) {
 	s.worker.SetLimiter(l)
 }
 
-// SetWorkerQueue sets how many prewarm batches may wait (size) and how
-// many run at once (batches). Must be called before the first trigger.
-func (s *Server) SetWorkerQueue(size, batches int) {
-	if size >= 0 {
-		s.workerQueueSize = size
+// SetWorkerQueue sets how many outputs may wait in the prewarm queue and
+// how many batches run at once. Must be called before the first trigger.
+// A batch is accepted into an empty queue even when it alone exceeds the
+// bound, so no batch is rejected forever.
+func (s *Server) SetWorkerQueue(outputs, batches int) {
+	if outputs >= 1 {
+		s.workerQueueOutputs = outputs
 	}
 	if batches >= 1 {
 		s.workerBatches = batches
@@ -243,16 +272,17 @@ func NewServer(s3Client types.S3Client, resizer types.Resizer, sizes [][]int, fo
 // dual-writes when the mode dictates it.
 func NewServerWithMode(originClient, cacheClient types.S3Client, mode CacheMode, resizer types.Resizer, sizes [][]int, format string) *Server {
 	return &Server{
-		originClient:    originClient,
-		cacheClient:     cacheClient,
-		resizer:         resizer,
-		worker:          worker.NewWorker(originClient, cacheClient, resizer, sizes, format, false),
-		mode:            mode,
-		maxDimension:    DefaultMaxDimension,
-		backfillSlots:   make(chan struct{}, defaultBackfillSlots),
-		notFoundMaxAge:  DefaultNotFoundMaxAge,
-		workerQueueSize: DefaultWorkerQueueSize,
-		workerBatches:   DefaultWorkerBatches,
+		originClient:       originClient,
+		cacheClient:        cacheClient,
+		resizer:            resizer,
+		worker:             worker.NewWorker(originClient, cacheClient, resizer, sizes, format, false),
+		mode:               mode,
+		maxDimension:       DefaultMaxDimension,
+		backfillSlots:      make(chan struct{}, defaultBackfillSlots),
+		notFoundMaxAge:     DefaultNotFoundMaxAge,
+		workerQueueOutputs: DefaultWorkerQueueOutputs,
+		workerBatches:      DefaultWorkerBatches,
+		resizeWaitTimeout:  DefaultResizeWaitTimeout,
 	}
 }
 
@@ -549,6 +579,10 @@ func (s *Server) resizeFromOriginal(ctx context.Context, key string, keysToTry [
 	}
 
 	resizedData, contentType, err := s.resize(ctx, data, opts)
+	if errors.Is(err, errResizeBusy) {
+		log.Printf("No resize slot for %s within %s", key, s.resizeWaitTimeout)
+		return resizeResult{status: http.StatusServiceUnavailable, errMsg: "Busy"}
+	}
 	if err != nil {
 		log.Printf("Resize error: %v", err)
 		return resizeResult{status: http.StatusInternalServerError, errMsg: "Resize error"}
@@ -754,13 +788,18 @@ func (s *Server) handleWorkerTrigger(w http.ResponseWriter, r *http.Request) {
 
 	// Queue the batch rather than start it: an unbounded goroutine per
 	// trigger let a burst of triggers resize on every core at once. When
-	// the queue is full the caller is told to retry later; Dreamshop does
-	// not mark a rejected batch as dispatched, so it is sent again.
+	// the queue is full the trigger gets 503. The caller does not retry on
+	// its own; a rejected batch is simply not prewarmed until it is
+	// triggered again, and its variants are rendered on first request.
+	sizes := len(payload.Sizes)
+	if sizes == 0 {
+		sizes = s.worker.DefaultSizeCount()
+	}
+	outputs := int64(len(payload.Images) * sizes * len(payload.Formats))
 	s.startWorkers.Do(s.runBatchWorkers)
-	select {
-	case s.batchQueue <- req:
-	default:
-		log.Printf("Worker queue full (%d batches waiting), rejecting batch clientId=%s", cap(s.batchQueue), req.ClientID)
+	if !s.enqueueBatch(queuedBatch{req: req, outputs: outputs}) {
+		log.Printf("Worker queue full (%d outputs waiting), rejecting batch clientId=%s with %d outputs",
+			atomic.LoadInt64(&s.queuedOutputs), req.ClientID, outputs)
 		w.Header().Set("Retry-After", "60")
 		s.httpError(w, "Worker queue full", http.StatusServiceUnavailable)
 		return
@@ -773,26 +812,68 @@ func (s *Server) handleWorkerTrigger(w http.ResponseWriter, r *http.Request) {
 // runBatchWorkers creates the batch queue and starts the goroutines that
 // drain it. Runs once, on the first trigger.
 func (s *Server) runBatchWorkers() {
-	s.batchQueue = make(chan worker.BatchRequest, s.workerQueueSize)
+	s.batchQueue = make(chan queuedBatch, maxQueuedBatches)
 	for i := 0; i < s.workerBatches; i++ {
 		go func() {
-			for req := range s.batchQueue {
-				if err := s.worker.ProcessBatch(context.Background(), req); err != nil {
-					log.Printf("Worker processing error for batch clientId=%s: %v", req.ClientID, err)
+			for qb := range s.batchQueue {
+				atomic.AddInt64(&s.queuedOutputs, -qb.outputs)
+				if err := s.worker.ProcessBatch(context.Background(), qb.req); err != nil {
+					log.Printf("Worker processing error for batch clientId=%s: %v", qb.req.ClientID, err)
 				}
 			}
 		}()
 	}
 }
 
+// enqueueBatch adds qb unless the outputs already waiting plus qb's would
+// exceed the bound. An empty queue always takes the batch.
+func (s *Server) enqueueBatch(qb queuedBatch) bool {
+	for {
+		queued := atomic.LoadInt64(&s.queuedOutputs)
+		if queued > 0 && queued+qb.outputs > int64(s.workerQueueOutputs) {
+			return false
+		}
+		if atomic.CompareAndSwapInt64(&s.queuedOutputs, queued, queued+qb.outputs) {
+			break
+		}
+	}
+	select {
+	case s.batchQueue <- qb:
+		return true
+	default:
+		atomic.AddInt64(&s.queuedOutputs, -qb.outputs)
+		return false
+	}
+}
+
+// errResizeBusy means no resize slot came free within resizeWaitTimeout.
+var errResizeBusy = errors.New("no resize slot within the wait timeout")
+
+// statusClientClosedRequest is nginx's non-standard status for a request
+// the client abandoned; it keeps those apart from real errors in the log.
+const statusClientClosedRequest = 499
+
 // resize runs one resize for an HTTP request under the shared limiter.
 // The time spent waiting for a slot is logged as resize_wait_ms and is
 // not part of the "resize" phase.
+//
+// The wait is bounded by resizeWaitTimeout: running out of it returns
+// errResizeBusy (answer 503); the request ending first returns ctx's
+// error (the client went away).
 func (s *Server) resize(ctx context.Context, data []byte, opts types.ImageOptions) ([]byte, string, error) {
-	release, wait, err := s.limiter.AcquireHTTP(ctx)
+	waitCtx := ctx
+	if s.resizeWaitTimeout > 0 {
+		var cancel context.CancelFunc
+		waitCtx, cancel = context.WithTimeout(ctx, s.resizeWaitTimeout)
+		defer cancel()
+	}
+	release, wait, err := s.limiter.AcquireHTTP(waitCtx)
 	accesslog.StatsFromContext(ctx).AddResizeWait(wait)
 	if err != nil {
-		return nil, "", err
+		if ctx.Err() != nil {
+			return nil, "", ctx.Err()
+		}
+		return nil, "", errResizeBusy
 	}
 	defer release()
 	var out []byte
