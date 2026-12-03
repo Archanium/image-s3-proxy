@@ -471,19 +471,22 @@ func TestParams_DualWritePerCacheMode(t *testing.T) {
 				t.Fatalf("status = %d, want 200 (body %q)", w.Code, w.Body.String())
 			}
 
+			// Live mode backfills the original into the cache after the
+			// response. Wait for it, and count variant writes only.
+			srv.waitBackfills()
 			if tt.mode == CacheModeOff {
 				if got := len(origin.putKeys()); got != 1 {
 					t.Errorf("off mode put %d times, want 1", got)
 				}
 				return
 			}
-			if got := len(origin.putKeys()); got != tt.wantOriginPut {
+			if got := len(variantKeys(origin.putKeys())); got != tt.wantOriginPut {
 				t.Errorf("origin puts = %d, want %d", got, tt.wantOriginPut)
 			}
-			if got := len(cache.putKeys()); got != tt.wantCachePut {
+			if got := len(variantKeys(cache.putKeys())); got != tt.wantCachePut {
 				t.Errorf("cache puts = %d, want %d", got, tt.wantCachePut)
 			}
-			if keys := cache.putKeys(); len(keys) > 0 && keys[0] != cacheKey {
+			if keys := variantKeys(cache.putKeys()); len(keys) > 0 && keys[0] != cacheKey {
 				t.Errorf("cache put key = %q, want %q", keys[0], cacheKey)
 			}
 		})
@@ -669,4 +672,16 @@ func TestParams_LegacyRoutesAreUnaffected(t *testing.T) {
 	if keys := origin.putKeys(); len(keys) != 1 || keys[0] != want {
 		t.Errorf("legacy put keys = %v, want [%q]", keys, want)
 	}
+}
+
+// variantKeys drops originals (backfilled into the cache in live mode) from
+// a list of written keys.
+func variantKeys(keys []string) []string {
+	var out []string
+	for _, k := range keys {
+		if !strings.Contains(k, "/catalog/") {
+			out = append(out, k)
+		}
+	}
+	return out
 }

@@ -1579,8 +1579,15 @@ type putRecorder struct {
 	order []string
 }
 
+// record and recordWithErr note variant writes only. In live mode the
+// fixture's original is read from the origin and copied into the cache in
+// the background; that backfill is not part of the dual-write under test,
+// and counting it made these tests racy.
 func (p *putRecorder) record(side string) func(ctx context.Context, key string, data []byte, contentType string) error {
 	return func(ctx context.Context, key string, data []byte, contentType string) error {
+		if strings.Contains(key, "/catalog/") {
+			return nil
+		}
 		p.mu.Lock()
 		defer p.mu.Unlock()
 		p.order = append(p.order, side)
@@ -1590,6 +1597,9 @@ func (p *putRecorder) record(side string) func(ctx context.Context, key string, 
 
 func (p *putRecorder) recordWithErr(side string, err error) func(ctx context.Context, key string, data []byte, contentType string) error {
 	return func(ctx context.Context, key string, data []byte, contentType string) error {
+		if strings.Contains(key, "/catalog/") {
+			return nil
+		}
 		p.mu.Lock()
 		defer p.mu.Unlock()
 		p.order = append(p.order, side)
@@ -1667,6 +1677,7 @@ func TestHandleResize_LiveMode_DualWritesCacheFirst(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("status %d", w.Code)
 	}
+	srv.waitBackfills()
 	got := p.Order()
 	if len(got) != 2 {
 		t.Fatalf("expected 2 puts (dual-write), got %d: %v", len(got), got)
@@ -1707,7 +1718,7 @@ func TestHandleResize_DualWriteCacheFailure_StillSucceeds(t *testing.T) {
 
 func TestHandleResize_DualWriteOriginFailure_StillSucceeds(t *testing.T) {
 	var p putRecorder
-	var logBuf bytes.Buffer
+	var logBuf syncBuffer
 	log.SetOutput(&logBuf)
 	t.Cleanup(func() { log.SetOutput(io.Discard) })
 
@@ -1723,6 +1734,7 @@ func TestHandleResize_DualWriteOriginFailure_StillSucceeds(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("status %d, want 200 (origin failure must not fail request)", w.Code)
 	}
+	srv.waitBackfills()
 	if len(p.Order()) != 2 {
 		t.Errorf("both puts must still be attempted; got order = %v", p.Order())
 	}
