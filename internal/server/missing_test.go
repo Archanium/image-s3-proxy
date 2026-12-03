@@ -136,16 +136,27 @@ func TestNegativeCache_ImageUploadedAfterTTLIsFound(t *testing.T) {
 	}
 }
 
-func TestNegativeCache_FailedReadsAreNotRemembered(t *testing.T) {
+func TestStorageError_Answers503AndIsNotRemembered(t *testing.T) {
 	s3 := &countingS3{objects: map[string]string{}, getErr: errors.New("connection reset")}
 	srv := NewServer(s3, resizeOK(), nil, "")
 	srv.SetNegativeCache(negcache.New(100, 10*time.Minute))
 
-	get(srv, missingPath)
+	w := get(srv, missingPath)
+	if w.Code != http.StatusServiceUnavailable {
+		t.Errorf("status = %d, want 503: a storage failure is not a missing image", w.Code)
+	}
+	if got := w.Header().Get("Cache-Control"); got != "max-age=30" {
+		t.Errorf("Cache-Control = %q, want the short max-age=30", got)
+	}
+	// One variant read, then the first candidate fails and the search stops
+	// instead of waiting on every remaining candidate.
+	if got := s3.calls(); got != 2 {
+		t.Errorf("S3 calls = %d, want 2", got)
+	}
 	before := s3.calls()
 	get(srv, missingPath)
 	if s3.calls() == before {
-		t.Error("a 404 caused by failed reads was remembered; the next request must try S3 again")
+		t.Error("a failed lookup was remembered; the next request must try S3 again")
 	}
 }
 

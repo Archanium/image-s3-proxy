@@ -104,6 +104,8 @@ Server:
 - `NEGATIVE_CACHE_SIZE` — maximum number of remembered keys (least recently used are dropped). Defaults to `10000`; each missing request uses up to two keys (the URL and the original).
 - `NOT_FOUND_MAX_AGE` — `Cache-Control: max-age` in seconds on `404` responses. Defaults to `300`. Other errors keep `max-age=30`.
 
+When a read of an original fails for a reason other than "not found" (a timeout, a 5xx), the lookup stops at that candidate and the request gets `503 Storage unavailable` with `max-age=30`, not a `404`: a storage outage must not be cached as a missing image, and trying the remaining candidates would only wait out one timeout each.
+
 Concurrent requests for the same variant that is not yet rendered share one original lookup and one resize; the access log marks the requests that waited with `"flight_shared":true`.
 
 Auth:

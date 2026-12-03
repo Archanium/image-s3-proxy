@@ -495,8 +495,12 @@ type resizeResult struct {
 func (s *Server) resizeFromOriginal(ctx context.Context, key string, keysToTry []string, opts types.ImageOptions) resizeResult {
 	data, _, _, allNotFound, err := s.readFirstOriginal(ctx, keysToTry)
 	if err != nil {
+		if !allNotFound {
+			log.Printf("Storage error looking for the original of %s: %v", key, err)
+			return resizeResult{status: http.StatusServiceUnavailable, errMsg: "Storage unavailable"}
+		}
 		log.Printf("Original not found after trying keys: %v", keysToTry)
-		return resizeResult{status: http.StatusNotFound, errMsg: "Original not found", missing: allNotFound}
+		return resizeResult{status: http.StatusNotFound, errMsg: "Original not found", missing: true}
 	}
 
 	// Resize
@@ -519,7 +523,8 @@ func (s *Server) resizeFromOriginal(ctx context.Context, key string, keysToTry [
 }
 
 // httpError writes an error response. A 404 may be cached for
-// notFoundMaxAge seconds; every other error for 30.
+// notFoundMaxAge seconds; every other error for 30, so a storage outage
+// (503) is not cached as long as a missing image.
 func (s *Server) httpError(w http.ResponseWriter, error string, code int) {
 	maxAge := 30
 	if code == http.StatusNotFound {
@@ -544,9 +549,12 @@ func (s *Server) handleFile(w http.ResponseWriter, r *http.Request, key string, 
 	}
 	data, contentType, _, allNotFound, err := s.readFirstOriginal(ctx, []string{originalKey})
 	if err != nil {
-		if allNotFound {
-			s.rememberMissing(requestKey, originalKey)
+		if !allNotFound {
+			log.Printf("Storage error reading %s: %v", originalKey, err)
+			s.httpError(w, "Storage unavailable", http.StatusServiceUnavailable)
+			return
 		}
+		s.rememberMissing(requestKey, originalKey)
 		s.httpError(w, "File not found", http.StatusNotFound)
 		return
 	}

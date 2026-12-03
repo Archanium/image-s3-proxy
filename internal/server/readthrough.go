@@ -98,8 +98,9 @@ func (s *Server) readOriginal(ctx context.Context, key string) ([]byte, string, 
 // returns the first that resolves, along with that key. Each key tried is
 // counted as the request's candidates_tried, and the key that hit is
 // logged as original_key. When none resolves, the last error is returned,
-// and allNotFound reports whether every candidate answered "not found"
-// rather than failing.
+// and allNotFound reports whether every candidate answered "not found".
+// The first read that fails for another reason ends the search with
+// allNotFound false.
 //
 // Only the first candidate may read through to the legacy fallback
 // bucket, unless fallbackAllCandidates is set: the old bucket's images
@@ -120,7 +121,10 @@ func (s *Server) readFirstOriginal(ctx context.Context, keys []string) (data []b
 			return data, contentType, k, false, nil
 		}
 		if !isNotFoundErr(err) {
-			allNotFound = false
+			// Storage failed (timeout, 5xx), so the later candidates would
+			// most likely fail the same way, each after its own timeout.
+			// Stop, and let the caller answer 503 rather than 404.
+			return nil, "", "", false, err
 		}
 	}
 	return nil, "", "", allNotFound && len(keys) > 0, err
