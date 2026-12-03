@@ -160,3 +160,31 @@ func TestTimings_ConcurrentRecord(t *testing.T) {
 		t.Errorf("concurrent Record total = %v, want %v", got, want)
 	}
 }
+
+func TestTimings_NestedTrackIsCarvedOutOfOuterPhase(t *testing.T) {
+	tm := NewTimings()
+	start := time.Now()
+	_ = tm.Track("s3-get-origin", func() error {
+		time.Sleep(10 * time.Millisecond)
+		return tm.Track("s3-get-fallback", func() error {
+			time.Sleep(30 * time.Millisecond)
+			return nil
+		})
+	})
+	wall := time.Since(start)
+
+	phases := tm.Phases()
+	outer, inner := phases["s3-get-origin"], phases["s3-get-fallback"]
+	if inner < 30*time.Millisecond {
+		t.Errorf("s3-get-fallback = %v, want >= 30ms", inner)
+	}
+	if outer >= 30*time.Millisecond {
+		t.Errorf("s3-get-origin = %v, want the fallback's 30ms carved out", outer)
+	}
+	if outer < 10*time.Millisecond {
+		t.Errorf("s3-get-origin = %v, want >= its own 10ms", outer)
+	}
+	if total := tm.Total(); total > wall {
+		t.Errorf("Total %v exceeds wall time %v: nested time counted twice", total, wall)
+	}
+}

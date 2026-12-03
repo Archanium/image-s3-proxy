@@ -33,6 +33,9 @@ var knownPhaseOrder = []string{"s3-exists", "s3-get", "resize", "s3-put"}
 type Timings struct {
 	mu     sync.Mutex
 	phases map[string]time.Duration
+	// recorded is the running sum of every Record call. Track uses it to
+	// see how much time phases nested inside its fn already claimed.
+	recorded time.Duration
 }
 
 // NewTimings returns an empty Timings ready for use.
@@ -50,15 +53,38 @@ func (t *Timings) Record(phase string, d time.Duration) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.phases[phase] += d
+	t.recorded += d
 }
 
 // Track times fn under the named phase and returns fn's error. The phase is
 // recorded whether fn succeeds or fails.
+//
+// Phases are exclusive: time that a nested Track or Record inside fn
+// attributes to another phase is subtracted from this one. That lets a
+// lower layer (the S3 client's legacy-bucket fallback) carve its share out
+// of the enclosing "s3-get-origin" phase while the sum of all phases still
+// equals the wall time spent. This relies on a request's phases being
+// recorded from one goroutine, which is how the server uses Timings.
 func (t *Timings) Track(phase string, fn func() error) error {
+	before := t.recordedTotal()
 	start := time.Now()
 	err := fn()
-	t.Record(phase, time.Since(start))
+	elapsed := time.Since(start)
+	nested := t.recordedTotal() - before
+	if nested > elapsed {
+		nested = elapsed
+	}
+	t.Record(phase, elapsed-nested)
 	return err
+}
+
+func (t *Timings) recordedTotal() time.Duration {
+	if t == nil {
+		return 0
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.recorded
 }
 
 // Total returns the sum of all recorded phase durations.

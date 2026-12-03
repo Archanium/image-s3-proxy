@@ -417,9 +417,49 @@ additions specific to this Go origin:
   seconds with 3-decimal precision. Same data as the `Server-Timing` response
   header, formatted for log shippers. The key is always present (`{}` on
   requests where no phases ran); only phases that actually executed appear
-  inside. Phase keys are: `s3-get`, `resize`, `s3-put` (off-mode), and
-  `s3-put-cache` / `s3-put-origin` (shadow/live modes). Future phase names
-  added via `s.time(ctx, "...", ...)` flow through automatically.
+  inside. Phase keys are: `s3-get`, `resize`, `s3-put` (off-mode),
+  `s3-put-cache` / `s3-put-origin` (shadow/live modes), `s3-get-origin`
+  (live mode: the origin read after a cache miss), and the legacy-bucket
+  fallback: `s3-get-fallback` (full key), `s3-get-fallback-stripped` (key
+  without the client id) and `s3-put-fallback` (copying a fallback hit into
+  the origin bucket). Phases are exclusive: fallback time is not also counted
+  in the `s3-get` or `s3-get-origin` phase that triggered it, so the phases
+  still add up to `upstream.responseTime`. When comparing with logs from
+before the fallback phases existed, add `s3-get-fallback*` and
+`s3-put-fallback` back to `s3-get` / `s3-get-origin`: those two phases
+dropped by exactly that amount. Future phase names added via
+  `s.time(ctx, "...", ...)` flow through automatically.
+
+Seven flat keys after `timings` say why a request took the time it did. They
+are present on every line (zero or empty when the request did not touch S3):
+
+| Key | Meaning |
+|-----|---------|
+| `s3_get_count` | S3 `GetObject` calls made, across the cache, origin and fallback buckets |
+| `s3_get_notfound` | of those, calls answered with "no such key" |
+| `s3_get_err` | of those, calls that failed for another reason |
+| `s3_retries` | SDK retry attempts beyond each call's first |
+| `candidates_tried` | candidate keys tried for the original (resize, `/files/` and `/_p/` routes) |
+| `original_key` | the candidate the original was found under; empty when none was (a 404) |
+| `variant_hit` | where the variant came from: `r2` (cache bucket), `origin`, or `miss` (went on to resize). Empty when no stored variant was looked up: a URL that matches no route, a `/_p/` passthrough, the worker trigger |
+
+### Worker batch log
+
+Each `POST /_/worker/trigger` batch writes one more JSON line to `stdout` when
+it finishes, told apart from access-log lines by `"type":"worker"`:
+
+```json
+{"@timestamp":"…","type":"worker","batch_id":"…","client_id":"39","version":3,
+ "images":2,"images_failed":0,"outputs":4,"outputs_saved":3,"outputs_skipped":1,
+ "outputs_failed":0,"resize_s":1.204,"s3_get_s":0.091,"s3_head_s":0.040,
+ "s3_put_s":0.310,"duration_s":1.652}
+```
+
+`batch_id` is the trigger request's correlation id (`extra.correlationId` on
+its access-log line). `images` and `outputs` (images × sizes × formats) are
+what the batch asked for; the other counters say what became of them. The
+`*_s` fields are summed per phase in seconds; `s3_head_s` is the skip-existing
+check.
 
 `Server-Timing` response header uses milliseconds (per W3C); the JSON log uses
 seconds (consistent with `request.time` and `upstream.responseTime`). Different
