@@ -111,10 +111,15 @@ type Server struct {
 	// is configured.
 	workerAuthToken string
 
-	// backfillSlots bounds in-flight cache backfills (see readthrough.go);
-	// backfills tracks them so tests and shutdown can wait for them.
-	backfillSlots chan struct{}
-	backfills     sync.WaitGroup
+	// backfillSlots bounds in-flight cache backfills (see readthrough.go)
+	// and originWriteSlots in-flight origin writes made after the response
+	// (see background.go). backfills tracks both kinds so tests and
+	// shutdown can wait for them.
+	backfillSlots    chan struct{}
+	originWriteSlots chan struct{}
+	backfills        sync.WaitGroup
+	pendingMu        sync.Mutex
+	pending          map[string]int // key → writes running after the response
 
 	// negative remembers requests and originals known to be missing, so a
 	// repeated 404 costs no S3 calls (see missing.go). Nil disables it.
@@ -279,6 +284,7 @@ func NewServerWithMode(originClient, cacheClient types.S3Client, mode CacheMode,
 		mode:               mode,
 		maxDimension:       DefaultMaxDimension,
 		backfillSlots:      make(chan struct{}, defaultBackfillSlots),
+		originWriteSlots:   make(chan struct{}, defaultOriginWriteSlots),
 		notFoundMaxAge:     DefaultNotFoundMaxAge,
 		workerQueueOutputs: DefaultWorkerQueueOutputs,
 		workerBatches:      DefaultWorkerBatches,
@@ -312,7 +318,8 @@ func (s *Server) effectiveReadClient(r *http.Request) types.S3Client {
 //   - off: a single timed "s3-put" against the cache client (which is the
 //     same as the origin in off mode), preserving the historical phase name.
 //   - shadow: origin first as "s3-put-origin", then cache as "s3-put-cache".
-//   - live: cache first as "s3-put-cache", then origin as "s3-put-origin".
+//   - live: cache as "s3-put-cache" before the response; origin after the
+//     response, in the background (see writeOriginLater).
 //
 // Failures on either side are logged but do not stop the second write or
 // fail the caller's request. This matches the existing "Put failure does
@@ -340,10 +347,16 @@ func (s *Server) putBoth(ctx context.Context, key string, data []byte, contentTy
 			{"cache", "s3-put-cache", s.cacheClient},
 		}
 	case CacheModeLive:
-		order = []writeTarget{
-			{"cache", "s3-put-cache", s.cacheClient},
-			{"origin", "s3-put-origin", s.originClient},
+		// The cache is what the next request reads, so it is written
+		// before the response. The origin copy is a safety net nobody
+		// reads on the request path; it is written after the response.
+		if err := s.time(ctx, "s3-put-cache", func() error {
+			return s.cacheClient.Put(ctx, key, data, contentType)
+		}); err != nil {
+			log.Printf("dual-write cache failed for %s: %v", key, err)
 		}
+		s.writeOriginLater(ctx, key, data, contentType)
+		return
 	}
 	for _, wt := range order {
 		wt := wt

@@ -1786,8 +1786,10 @@ func TestServeHTTP_ServerTiming_LiveMode_PhasesSplit(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("status %d", w.Code)
 	}
+	// The origin write happens after the response in live mode, so it is
+	// not part of the request's timings.
 	got := parseServerTimingPhases(t, w.Header().Get("Server-Timing"))
-	for _, phase := range []string{"s3-get", "resize", "s3-put-cache", "s3-put-origin"} {
+	for _, phase := range []string{"s3-get", "resize", "s3-put-cache"} {
 		if !got[phase] {
 			t.Errorf("Server-Timing missing %q in live mode; got %v", phase, w.Header().Get("Server-Timing"))
 		}

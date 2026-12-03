@@ -163,7 +163,8 @@ func (s *Server) handleParams(w http.ResponseWriter, r *http.Request, key string
 		return
 	}
 
-	s.putBoth(ctx, paramCacheKey(src, opts.Canonical()), resized, contentType)
+	// Detached: a client that leaves now must not cancel the cache write.
+	s.putBoth(detach(ctx), paramCacheKey(src, opts.Canonical()), resized, contentType)
 	s.serveImage(w, resized, contentType)
 }
 

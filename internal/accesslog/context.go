@@ -23,3 +23,21 @@ func TimingsFromContext(ctx context.Context) *Timings {
 	}
 	return NewTimings()
 }
+
+type correlationIDKey struct{}
+
+// WithCorrelationID returns a copy of ctx carrying the request's
+// correlation id, so work that outlives the request can still name it.
+func WithCorrelationID(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, correlationIDKey{}, id)
+}
+
+// CorrelationIDFromContext returns the correlation id stored in ctx, or
+// "" when there is none.
+func CorrelationIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	id, _ := ctx.Value(correlationIDKey{}).(string)
+	return id
+}
