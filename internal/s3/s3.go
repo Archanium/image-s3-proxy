@@ -9,8 +9,10 @@ import (
 	"log"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"image-proxy/internal/accesslog"
+	"image-proxy/internal/types"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
@@ -41,6 +43,25 @@ type Client struct {
 	client         s3API
 	bucket         string
 	fallbackClient *Client
+
+	// timeout caps each S3 call (GetObject including reading the body,
+	// HeadObject, PutObject), SDK retries included. Zero means no cap
+	// beyond the caller's context.
+	timeout time.Duration
+}
+
+// SetTimeout caps every S3 call this client makes. Zero disables the cap.
+// The fallback client has its own timeout; set it there too.
+func (c *Client) SetTimeout(d time.Duration) {
+	c.timeout = d
+}
+
+// callContext derives the context for one S3 call.
+func (c *Client) callContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if c.timeout > 0 {
+		return context.WithTimeout(ctx, c.timeout)
+	}
+	return context.WithCancel(ctx)
 }
 
 func NewClient(ctx context.Context, bucket, region, accessKey, secretKey, endpoint string) (*Client, error) {
@@ -108,14 +129,16 @@ func isNotFound(err error) bool {
 }
 
 func (c *Client) Exists(ctx context.Context, key string) (bool, error) {
-	_, err := c.client.HeadObject(ctx, &s3.HeadObjectInput{
+	callCtx, cancel := c.callContext(ctx)
+	defer cancel()
+	_, err := c.client.HeadObject(callCtx, &s3.HeadObjectInput{
 		Bucket: aws.String(c.bucket),
 		Key:    aws.String(key),
 	})
 	if err != nil {
 		if isNotFound(err) {
 			// Check fallback if configured
-			if c.fallbackClient != nil {
+			if c.fallbackClient != nil && types.FallbackAllowed(ctx) {
 				log.Printf("Not found in primary bucket %s, checking fallback bucket %s for existence", c.bucket, c.fallbackClient.bucket)
 				exists, fallbackErr := c.fallbackClient.Exists(ctx, key)
 				// If not found in fallback with original key, try stripping the first prefix (clientId)
@@ -151,7 +174,7 @@ func (c *Client) Get(ctx context.Context, key string) ([]byte, string, error) {
 	if err == nil {
 		return data, contentType, nil
 	}
-	if !isNotFound(err) || c.fallbackClient == nil {
+	if !isNotFound(err) || c.fallbackClient == nil || !types.FallbackAllowed(ctx) {
 		if !isNotFound(err) {
 			log.Printf("Failed to get object from S3: %v", err)
 		}
@@ -198,8 +221,11 @@ func (c *Client) Get(ctx context.Context, key string) ([]byte, string, error) {
 // accesslog.Stats.
 func (c *Client) getObject(ctx context.Context, key string) ([]byte, string, error) {
 	stats := accesslog.StatsFromContext(ctx)
+	// The timeout covers reading the body too, so cancel only on return.
+	callCtx, cancel := c.callContext(ctx)
+	defer cancel()
 	var attempts int32
-	output, err := c.client.GetObject(withAttemptCount(ctx, &attempts), &s3.GetObjectInput{
+	output, err := c.client.GetObject(withAttemptCount(callCtx, &attempts), &s3.GetObjectInput{
 		Bucket: aws.String(c.bucket),
 		Key:    aws.String(key),
 	})
@@ -232,7 +258,9 @@ func (c *Client) getObject(ctx context.Context, key string) ([]byte, string, err
 
 func (c *Client) Put(ctx context.Context, key string, data []byte, contentType string) error {
 	log.Printf("Uploading to S3: bucket=%s, key=%s, contentType=%s", c.bucket, key, contentType)
-	_, err := c.client.PutObject(ctx, &s3.PutObjectInput{
+	callCtx, cancel := c.callContext(ctx)
+	defer cancel()
+	_, err := c.client.PutObject(callCtx, &s3.PutObjectInput{
 		Bucket:      aws.String(c.bucket),
 		Key:         aws.String(key),
 		Body:        bytes.NewReader(data),

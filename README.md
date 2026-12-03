@@ -93,11 +93,18 @@ Cache bucket (only used when `CACHE_MODE != off`):
 - `CACHE_AWS_ACCESS_KEY_ID` / `CACHE_AWS_SECRET_ACCESS_KEY` — cache-bucket credentials.
 - `CACHE_AWS_REGION` — inherits `AWS_REGION` when unset.
 
-Legacy fallback (origin-side migration; unchanged):
+Legacy fallback (origin-side migration):
 - `OLD_S3_BUCKET`, `OLD_S3_REGION`, `OLD_S3_ACCESS_KEY_ID`, `OLD_S3_SECRET_ACCESS_KEY`, `OLD_S3_ENDPOINT` — when set, the origin client consults this bucket as a fallback for not-found lookups and copies hits back to the primary origin bucket. The cache client never has a fallback.
+- `FALLBACK_ALL_CANDIDATES=true` — let every candidate key for an original consult the fallback bucket. By default only the first candidate does: the later candidates are guesses at other layouts and extensions, and consulting the fallback for each of them made a missing image cost dozens of sequential S3 calls. Over a week of production logs every original found in the fallback bucket was found under the first candidate.
 
 Server:
 - `PORT` — server port. Defaults to `8080`.
+- `S3_TIMEOUT` — cap on each S3 call (GET including the body, HEAD, PUT), SDK retries included. A Go duration (`5s`, `500ms`) or a number of seconds. Defaults to `5s`; `0` disables the cap. A timed-out read is an error, not a not-found, so it is never remembered by the negative cache.
+- `NEGATIVE_CACHE_TTL` — how long a missing image is remembered, so a repeated request is answered `404` without any S3 call. Same format as `S3_TIMEOUT`. Defaults to `10m`; `0` disables the cache. An original uploaded while its absence is remembered is served once the TTL runs out. Only a lookup where every candidate answered "not found" is remembered.
+- `NEGATIVE_CACHE_SIZE` — maximum number of remembered keys (least recently used are dropped). Defaults to `10000`; each missing request uses up to two keys (the URL and the original).
+- `NOT_FOUND_MAX_AGE` — `Cache-Control: max-age` in seconds on `404` responses. Defaults to `300`. Other errors keep `max-age=30`.
+
+Concurrent requests for the same variant that is not yet rendered share one original lookup and one resize; the access log marks the requests that waited with `"flight_shared":true`.
 
 Auth:
 - `WORKER_AUTH_TOKEN` — optional bearer token for `POST /_/worker/trigger`.
@@ -430,7 +437,7 @@ before the fallback phases existed, add `s3-get-fallback*` and
 dropped by exactly that amount. Future phase names added via
   `s.time(ctx, "...", ...)` flow through automatically.
 
-Seven flat keys after `timings` say why a request took the time it did. They
+Nine flat keys after `timings` say why a request took the time it did. They
 are present on every line (zero or empty when the request did not touch S3):
 
 | Key | Meaning |
@@ -442,6 +449,8 @@ are present on every line (zero or empty when the request did not touch S3):
 | `candidates_tried` | candidate keys tried for the original (resize, `/files/` and `/_p/` routes) |
 | `original_key` | the candidate the original was found under; empty when none was (a 404) |
 | `variant_hit` | where the variant came from: `r2` (cache bucket), `origin`, or `miss` (went on to resize). Empty when no stored variant was looked up: a URL that matches no route, a `/_p/` passthrough, the worker trigger |
+| `negative_hit` | `true` when the `404` came from the negative cache, without S3 calls |
+| `flight_shared` | `true` when the request waited for another request's identical resize; its S3 counters are then zero |
 
 ### Worker batch log
 

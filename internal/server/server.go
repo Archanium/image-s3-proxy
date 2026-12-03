@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"image-proxy/internal/accesslog"
+	"image-proxy/internal/flight"
+	"image-proxy/internal/negcache"
 	"image-proxy/internal/types"
 	"image-proxy/internal/urlsign"
 	"image-proxy/internal/worker"
@@ -110,6 +112,43 @@ type Server struct {
 	// backfills tracks them so tests and shutdown can wait for them.
 	backfillSlots chan struct{}
 	backfills     sync.WaitGroup
+
+	// negative remembers requests and originals known to be missing, so a
+	// repeated 404 costs no S3 calls (see missing.go). Nil disables it.
+	negative *negcache.Cache
+
+	// resizes collapses concurrent resizes of the same variant into one
+	// original lookup and one libvips run.
+	resizes flight.Group
+
+	// fallbackAllCandidates lets every candidate key for an original read
+	// through to the legacy fallback bucket. Off by default: only the
+	// first candidate does (see readFirstOriginal).
+	fallbackAllCandidates bool
+
+	// notFoundMaxAge is the Cache-Control max-age, in seconds, on 404s.
+	notFoundMaxAge int
+}
+
+// DefaultNotFoundMaxAge is the Cache-Control max-age on 404 responses.
+// Other error responses keep max-age=30.
+const DefaultNotFoundMaxAge = 300
+
+// SetNegativeCache enables remembering missing images. Nil disables it.
+// Called once at startup, like the other setters.
+func (s *Server) SetNegativeCache(c *negcache.Cache) {
+	s.negative = c
+}
+
+// SetFallbackAllCandidates restores the old lookup where every candidate
+// key for an original reads through to the legacy fallback bucket.
+func (s *Server) SetFallbackAllCandidates(on bool) {
+	s.fallbackAllCandidates = on
+}
+
+// SetNotFoundMaxAge overrides DefaultNotFoundMaxAge.
+func (s *Server) SetNotFoundMaxAge(seconds int) {
+	s.notFoundMaxAge = seconds
 }
 
 // SetWorkerAuthToken enables bearer-token authentication on
@@ -163,13 +202,14 @@ func NewServer(s3Client types.S3Client, resizer types.Resizer, sizes [][]int, fo
 // dual-writes when the mode dictates it.
 func NewServerWithMode(originClient, cacheClient types.S3Client, mode CacheMode, resizer types.Resizer, sizes [][]int, format string) *Server {
 	return &Server{
-		originClient:  originClient,
-		cacheClient:   cacheClient,
-		resizer:       resizer,
-		worker:        worker.NewWorker(originClient, cacheClient, resizer, sizes, format, false),
-		mode:          mode,
-		maxDimension:  DefaultMaxDimension,
-		backfillSlots: make(chan struct{}, defaultBackfillSlots),
+		originClient:   originClient,
+		cacheClient:    cacheClient,
+		resizer:        resizer,
+		worker:         worker.NewWorker(originClient, cacheClient, resizer, sizes, format, false),
+		mode:           mode,
+		maxDimension:   DefaultMaxDimension,
+		backfillSlots:  make(chan struct{}, defaultBackfillSlots),
+		notFoundMaxAge: DefaultNotFoundMaxAge,
 	}
 }
 
@@ -252,6 +292,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
 	log.Printf("Received request for key: %s", key)
+
+	// 0b. A request that recently ended in "original not found" is
+	// answered from memory, without any S3 call.
+	if s.knownMissing(ctx, negRequestKey(key)) {
+		log.Printf("Key %s is known to be missing, serving 404 from memory", key)
+		s.httpError(w, "Not Found", http.StatusNotFound)
+		return
+	}
 
 	// 0a. Processing-option route. Only reachable once signing is
 	// configured; until then the prefix is not special and falls through to
@@ -397,11 +445,58 @@ func (s *Server) handleResize(w http.ResponseWriter, r *http.Request, key string
 	// the upstream catalog system writes them).
 	// Try multiple possible locations for the original image
 	keysToTry := originCandidateKeys(clientId, folder, path, format)
-	data, _, _, err := s.readFirstOriginal(ctx, keysToTry)
-	if err != nil {
-		log.Printf("Original not found after trying keys: %v", keysToTry)
+	requestKey := strings.TrimPrefix(r.URL.Path, "/")
+	if s.knownMissing(ctx, negOriginalKey(keysToTry[0])) {
+		log.Printf("Original %s is known to be missing, serving 404 from memory", keysToTry[0])
+		s.negative.Add(negRequestKey(requestKey))
 		s.httpError(w, "Original not found", http.StatusNotFound)
 		return
+	}
+
+	// Concurrent requests for the same variant share one lookup and one
+	// resize. The shared run is detached from the first request's
+	// cancellation, so a client that hangs up does not fail the others;
+	// the S3 timeout still bounds it.
+	v, shared := s.resizes.Do(key, func() interface{} {
+		return s.resizeFromOriginal(detach(ctx), key, keysToTry, opts)
+	})
+	res := v.(resizeResult)
+	if shared {
+		accesslog.StatsFromContext(ctx).SetFlightShared()
+	}
+	if res.missing {
+		s.rememberMissing(requestKey, keysToTry[0])
+	}
+	if res.status != http.StatusOK {
+		s.httpError(w, res.errMsg, res.status)
+		return
+	}
+
+	// Serve
+	w.Header().Set("Content-Type", res.contentType)
+	w.Header().Set("Cache-Control", "max-age=31536000")
+	w.Write(res.data)
+}
+
+// resizeResult is what one shared resize run hands every request that
+// waited for it.
+type resizeResult struct {
+	status      int
+	errMsg      string
+	data        []byte
+	contentType string
+	// missing is true when every candidate for the original answered
+	// "not found" (as opposed to failing).
+	missing bool
+}
+
+// resizeFromOriginal finds the original, resizes it and writes the variant
+// back. It runs once per variant key at a time (see handleResize).
+func (s *Server) resizeFromOriginal(ctx context.Context, key string, keysToTry []string, opts types.ImageOptions) resizeResult {
+	data, _, _, allNotFound, err := s.readFirstOriginal(ctx, keysToTry)
+	if err != nil {
+		log.Printf("Original not found after trying keys: %v", keysToTry)
+		return resizeResult{status: http.StatusNotFound, errMsg: "Original not found", missing: allNotFound}
 	}
 
 	// Resize
@@ -414,22 +509,23 @@ func (s *Server) handleResize(w http.ResponseWriter, r *http.Request, key string
 	})
 	if err != nil {
 		log.Printf("Resize error: %v", err)
-		s.httpError(w, "Resize error", http.StatusInternalServerError)
-		return
+		return resizeResult{status: http.StatusInternalServerError, errMsg: "Resize error"}
 	}
 
 	// Save back via the dual-write helper. The mode dictates target(s)
 	// and ordering; failure is logged but does not fail the request.
 	s.putBoth(ctx, key, resizedData, contentType)
-
-	// Serve
-	w.Header().Set("Content-Type", contentType)
-	w.Header().Set("Cache-Control", "max-age=31536000")
-	w.Write(resizedData)
+	return resizeResult{status: http.StatusOK, data: resizedData, contentType: contentType}
 }
 
+// httpError writes an error response. A 404 may be cached for
+// notFoundMaxAge seconds; every other error for 30.
 func (s *Server) httpError(w http.ResponseWriter, error string, code int) {
-	w.Header().Set("Cache-Control", "max-age=30")
+	maxAge := 30
+	if code == http.StatusNotFound {
+		maxAge = s.notFoundMaxAge
+	}
+	w.Header().Set("Cache-Control", "max-age="+strconv.Itoa(maxAge))
 	http.Error(w, error, code)
 }
 
@@ -440,8 +536,17 @@ func (s *Server) handleFile(w http.ResponseWriter, r *http.Request, key string, 
 	clientId := groups["clientId"]
 	originalKey := clientId + "/files/" + fileId + "/" + path
 
-	data, contentType, _, err := s.readFirstOriginal(ctx, []string{originalKey})
+	requestKey := strings.TrimPrefix(r.URL.Path, "/")
+	if s.knownMissing(ctx, negOriginalKey(originalKey)) {
+		s.negative.Add(negRequestKey(requestKey))
+		s.httpError(w, "File not found", http.StatusNotFound)
+		return
+	}
+	data, contentType, _, allNotFound, err := s.readFirstOriginal(ctx, []string{originalKey})
 	if err != nil {
+		if allNotFound {
+			s.rememberMissing(requestKey, originalKey)
+		}
 		s.httpError(w, "File not found", http.StatusNotFound)
 		return
 	}

@@ -76,3 +76,20 @@ type Storage interface {
 	Get(key string) ([]byte, string, error)
 	Put(key string, data []byte, contentType string) error
 }
+
+type noFallbackKey struct{}
+
+// WithoutFallback marks ctx so an S3Client read made with it does not try
+// a legacy fallback bucket. The server uses it for every candidate key
+// after the first when looking for an original: a miss there is far more
+// likely a wrong guess at the key than an image left behind in the old
+// bucket.
+func WithoutFallback(ctx context.Context) context.Context {
+	return context.WithValue(ctx, noFallbackKey{}, true)
+}
+
+// FallbackAllowed reports whether ctx permits a legacy fallback read.
+func FallbackAllowed(ctx context.Context) bool {
+	v, _ := ctx.Value(noFallbackKey{}).(bool)
+	return !v
+}

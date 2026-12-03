@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"image-proxy/internal/accesslog"
+	"image-proxy/internal/types"
 )
 
 // defaultBackfillSlots bounds how many cache backfills may be in flight at
@@ -96,21 +97,33 @@ func (s *Server) readOriginal(ctx context.Context, key string) ([]byte, string, 
 // readFirstOriginal tries candidate keys for an original in order and
 // returns the first that resolves, along with that key. Each key tried is
 // counted as the request's candidates_tried, and the key that hit is
-// logged as original_key. When none resolves, the last error is returned.
-func (s *Server) readFirstOriginal(ctx context.Context, keys []string) ([]byte, string, string, error) {
+// logged as original_key. When none resolves, the last error is returned,
+// and allNotFound reports whether every candidate answered "not found"
+// rather than failing.
+//
+// Only the first candidate may read through to the legacy fallback
+// bucket, unless fallbackAllCandidates is set: the old bucket's images
+// live under the primary key layout, so the later guesses only multiplied
+// the S3 calls behind every 404.
+func (s *Server) readFirstOriginal(ctx context.Context, keys []string) (data []byte, contentType, key string, allNotFound bool, err error) {
 	stats := accesslog.StatsFromContext(ctx)
-	var data []byte
-	var contentType string
-	var err error
-	for _, k := range keys {
+	allNotFound = true
+	for i, k := range keys {
 		stats.CountCandidate()
-		data, contentType, err = s.readOriginal(ctx, k)
+		readCtx := ctx
+		if i > 0 && !s.fallbackAllCandidates {
+			readCtx = types.WithoutFallback(ctx)
+		}
+		data, contentType, err = s.readOriginal(readCtx, k)
 		if err == nil {
 			stats.SetOriginalKey(k)
-			return data, contentType, k, nil
+			return data, contentType, k, false, nil
+		}
+		if !isNotFoundErr(err) {
+			allNotFound = false
 		}
 	}
-	return nil, "", "", err
+	return nil, "", "", allNotFound && len(keys) > 0, err
 }
 
 // readThrough reads key from the cache, falls back to the origin when the

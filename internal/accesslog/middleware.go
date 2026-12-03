@@ -84,6 +84,8 @@ func Middleware(next http.Handler, logger *Logger, upstreamHost string) http.Han
 			CandidatesTried: stats.CandidatesTried,
 			OriginalKey:     stats.OriginalKey,
 			VariantHit:      stats.VariantHit,
+			NegativeHit:     stats.NegativeHit,
+			FlightShared:    stats.FlightShared,
 		}
 		logger.Emit(entry)
 	})
