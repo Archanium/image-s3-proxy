@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 )
@@ -130,9 +131,13 @@ type Server struct {
 	notFoundMaxAge int
 }
 
+// sharedResizeTimeout bounds one shared resize run (lookup, resize and
+// write), which is detached from any single request's cancellation.
+const sharedResizeTimeout = 2 * time.Minute
+
 // DefaultNotFoundMaxAge is the Cache-Control max-age on 404 responses.
 // Other error responses keep max-age=30.
-const DefaultNotFoundMaxAge = 300
+const DefaultNotFoundMaxAge = 60
 
 // SetNegativeCache enables remembering missing images. Nil disables it.
 // Called once at startup, like the other setters.
@@ -293,14 +298,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	log.Printf("Received request for key: %s", key)
 
-	// 0b. A request that recently ended in "original not found" is
-	// answered from memory, without any S3 call.
-	if s.knownMissing(ctx, negRequestKey(key)) {
-		log.Printf("Key %s is known to be missing, serving 404 from memory", key)
-		s.httpError(w, "Not Found", http.StatusNotFound)
-		return
-	}
-
 	// 0a. Processing-option route. Only reachable once signing is
 	// configured; until then the prefix is not special and falls through to
 	// the ordinary 404 below.
@@ -445,10 +442,10 @@ func (s *Server) handleResize(w http.ResponseWriter, r *http.Request, key string
 	// the upstream catalog system writes them).
 	// Try multiple possible locations for the original image
 	keysToTry := originCandidateKeys(clientId, folder, path, format)
-	requestKey := strings.TrimPrefix(r.URL.Path, "/")
+	// Checked only after the variant read missed, so a variant rendered
+	// since (by the prewarm worker, say) is served at once.
 	if s.knownMissing(ctx, negOriginalKey(keysToTry[0])) {
 		log.Printf("Original %s is known to be missing, serving 404 from memory", keysToTry[0])
-		s.negative.Add(negRequestKey(requestKey))
 		s.httpError(w, "Original not found", http.StatusNotFound)
 		return
 	}
@@ -458,14 +455,24 @@ func (s *Server) handleResize(w http.ResponseWriter, r *http.Request, key string
 	// cancellation, so a client that hangs up does not fail the others;
 	// the S3 timeout still bounds it.
 	v, shared := s.resizes.Do(key, func() interface{} {
-		return s.resizeFromOriginal(detach(ctx), key, keysToTry, opts)
+		// Detached from the first request's cancellation, but still
+		// bounded, even when S3_TIMEOUT is 0.
+		sharedCtx, cancel := context.WithTimeout(detach(ctx), sharedResizeTimeout)
+		defer cancel()
+		return s.resizeFromOriginal(sharedCtx, key, keysToTry, opts)
 	})
-	res := v.(resizeResult)
+	res, ok := v.(resizeResult)
+	if !ok {
+		// The shared run panicked; the request that ran it reports the
+		// panic, the ones that waited get a plain 500.
+		s.httpError(w, "Resize error", http.StatusInternalServerError)
+		return
+	}
 	if shared {
 		accesslog.StatsFromContext(ctx).SetFlightShared()
 	}
 	if res.missing {
-		s.rememberMissing(requestKey, keysToTry[0])
+		s.rememberMissing(keysToTry[0])
 	}
 	if res.status != http.StatusOK {
 		s.httpError(w, res.errMsg, res.status)
@@ -527,8 +534,11 @@ func (s *Server) resizeFromOriginal(ctx context.Context, key string, keysToTry [
 // (503) is not cached as long as a missing image.
 func (s *Server) httpError(w http.ResponseWriter, error string, code int) {
 	maxAge := 30
-	if code == http.StatusNotFound {
+	switch code {
+	case http.StatusNotFound:
 		maxAge = s.notFoundMaxAge
+	case http.StatusServiceUnavailable:
+		w.Header().Set("Retry-After", "30")
 	}
 	w.Header().Set("Cache-Control", "max-age="+strconv.Itoa(maxAge))
 	http.Error(w, error, code)
@@ -541,9 +551,7 @@ func (s *Server) handleFile(w http.ResponseWriter, r *http.Request, key string, 
 	clientId := groups["clientId"]
 	originalKey := clientId + "/files/" + fileId + "/" + path
 
-	requestKey := strings.TrimPrefix(r.URL.Path, "/")
 	if s.knownMissing(ctx, negOriginalKey(originalKey)) {
-		s.negative.Add(negRequestKey(requestKey))
 		s.httpError(w, "File not found", http.StatusNotFound)
 		return
 	}
@@ -554,7 +562,7 @@ func (s *Server) handleFile(w http.ResponseWriter, r *http.Request, key string, 
 			s.httpError(w, "Storage unavailable", http.StatusServiceUnavailable)
 			return
 		}
-		s.rememberMissing(requestKey, originalKey)
+		s.rememberMissing(originalKey)
 		s.httpError(w, "File not found", http.StatusNotFound)
 		return
 	}
@@ -691,6 +699,12 @@ func (s *Server) handleWorkerTrigger(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		version = v
+	}
+
+	// A prewarm trigger means these originals exist now (the catalog
+	// system triggers after uploading), so forget any earlier "missing".
+	for _, img := range payload.Images {
+		s.negative.Remove(negOriginalKey(img))
 	}
 
 	req := worker.BatchRequest{

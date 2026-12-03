@@ -73,3 +73,15 @@ func TestCache_DisabledIsNil(t *testing.T) {
 		}
 	}
 }
+
+func TestCache_Remove(t *testing.T) {
+	c := New(10, time.Hour)
+	c.Add("a")
+	c.Remove("a")
+	c.Remove("missing") // no-op
+	if c.Has("a") || c.Len() != 0 {
+		t.Error("removed key still present")
+	}
+	var nilCache *Cache
+	nilCache.Remove("a")
+}

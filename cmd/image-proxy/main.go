@@ -84,7 +84,10 @@ func main() {
 	// S3_TIMEOUT caps every S3 call, SDK retries included. Without it a
 	// hanging endpoint held a request for minutes.
 	s3Timeout := envDuration("S3_TIMEOUT", 5*time.Second)
-	log.Printf("S3 call timeout: %s", s3Timeout)
+	// S3_BODY_TIMEOUT caps reading a response body separately, so a large
+	// original is not cut off by the short call timeout.
+	s3BodyTimeout := envDuration("S3_BODY_TIMEOUT", 30*time.Second)
+	log.Printf("S3 call timeout: %s, body read timeout: %s", s3Timeout, s3BodyTimeout)
 
 	ctx := context.Background()
 	originClient, err := s3.NewClient(ctx, bucket, region, accessKey, secretKey, endpoint)
@@ -92,6 +95,7 @@ func main() {
 		log.Fatalf("Failed to initialize S3 client: %v", err)
 	}
 	originClient.SetTimeout(s3Timeout)
+	originClient.SetBodyTimeout(s3BodyTimeout)
 
 	// Optional fallback client for legacy-bucket migration on the origin
 	// side. The cache client never carries a fallback (a cache miss is
@@ -112,6 +116,7 @@ func main() {
 			log.Printf("Warning: Failed to initialize fallback S3 client: %v", err)
 		} else {
 			fallbackClient.SetTimeout(s3Timeout)
+			fallbackClient.SetBodyTimeout(s3BodyTimeout)
 			originClient.SetFallback(fallbackClient)
 		}
 	}
@@ -135,6 +140,7 @@ func main() {
 			log.Fatalf("Failed to initialize cache S3 client: %v", err)
 		}
 		built.SetTimeout(s3Timeout)
+		built.SetBodyTimeout(s3BodyTimeout)
 		cacheClient = built
 	}
 

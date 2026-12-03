@@ -117,7 +117,6 @@ func (s *Server) handleParams(w http.ResponseWriter, r *http.Request, key string
 	// is an origin-client read and inherits the fallback-bucket lazy
 	// migration for free.
 	if s.knownMissing(ctx, negOriginalKey(src.candidates[0])) {
-		s.negative.Add(negRequestKey(key))
 		s.httpError(w, "Original not found", http.StatusNotFound)
 		return
 	}
@@ -128,7 +127,7 @@ func (s *Server) handleParams(w http.ResponseWriter, r *http.Request, key string
 			s.httpError(w, "Storage unavailable", http.StatusServiceUnavailable)
 			return
 		}
-		s.rememberMissing(key, src.candidates[0])
+		s.rememberMissing(src.candidates[0])
 		log.Printf("param route: original not found after trying keys: %v", src.candidates)
 		s.httpError(w, "Original not found", http.StatusNotFound)
 		return

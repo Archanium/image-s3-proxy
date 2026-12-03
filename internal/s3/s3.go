@@ -44,10 +44,19 @@ type Client struct {
 	bucket         string
 	fallbackClient *Client
 
-	// timeout caps each S3 call (GetObject including reading the body,
-	// HeadObject, PutObject), SDK retries included. Zero means no cap
-	// beyond the caller's context.
-	timeout time.Duration
+	// timeout caps each S3 call until the response headers arrive
+	// (GetObject, HeadObject, PutObject), SDK retries included.
+	// bodyTimeout separately caps reading a GetObject body, so a large
+	// original on a slow link is not cut off by the short call timeout.
+	// Zero means no cap beyond the caller's context.
+	timeout     time.Duration
+	bodyTimeout time.Duration
+}
+
+// SetBodyTimeout caps reading the body of one GetObject response. Zero
+// disables the cap. Set it on the fallback client too.
+func (c *Client) SetBodyTimeout(d time.Duration) {
+	c.bodyTimeout = d
 }
 
 // SetTimeout caps every S3 call this client makes. Zero disables the cap.
@@ -202,7 +211,11 @@ func (c *Client) Get(ctx context.Context, key string) ([]byte, string, error) {
 	}
 
 	if fallbackErr != nil {
-		return nil, "", fallbackErr
+		if isNotFound(fallbackErr) {
+			return nil, "", fallbackErr
+		}
+		// The primary answered "not found"; only the legacy bucket failed.
+		return nil, "", fmt.Errorf("%w: %v", types.ErrFallbackUnavailable, fallbackErr)
 	}
 	log.Printf("Found in fallback bucket, moving to primary bucket: %s", key)
 	// Save it back to the primary bucket for future requests.
@@ -221,14 +234,38 @@ func (c *Client) Get(ctx context.Context, key string) ([]byte, string, error) {
 // accesslog.Stats.
 func (c *Client) getObject(ctx context.Context, key string) ([]byte, string, error) {
 	stats := accesslog.StatsFromContext(ctx)
-	// The timeout covers reading the body too, so cancel only on return.
-	callCtx, cancel := c.callContext(ctx)
+
+	// One cancellable context for the call and its body. A timer cancels
+	// it: first after timeout, while waiting for the response; then, once
+	// the headers are in, after bodyTimeout, while reading the body.
+	callCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	var timedOut int32
+	arm := func(d time.Duration) *time.Timer {
+		if d <= 0 {
+			return nil
+		}
+		return time.AfterFunc(d, func() {
+			atomic.StoreInt32(&timedOut, 1)
+			cancel()
+		})
+	}
+	timeoutErr := func(err error, phase string, d time.Duration) error {
+		if atomic.LoadInt32(&timedOut) == 1 {
+			return fmt.Errorf("%w: S3 %s exceeded %s: %v", context.DeadlineExceeded, phase, d, err)
+		}
+		return err
+	}
+
+	timer := arm(c.timeout)
 	var attempts int32
 	output, err := c.client.GetObject(withAttemptCount(callCtx, &attempts), &s3.GetObjectInput{
 		Bucket: aws.String(c.bucket),
 		Key:    aws.String(key),
 	})
+	if timer != nil {
+		timer.Stop()
+	}
 	if n := atomic.LoadInt32(&attempts); n > 1 {
 		stats.AddS3Retries(int(n) - 1)
 	}
@@ -238,14 +275,19 @@ func (c *Client) getObject(ctx context.Context, key string) ([]byte, string, err
 		} else {
 			stats.CountS3Get(accesslog.S3GetError)
 		}
-		return nil, "", err
+		return nil, "", timeoutErr(err, "GetObject", c.timeout)
 	}
 	defer output.Body.Close()
 
+	if atomic.LoadInt32(&timedOut) == 0 {
+		if t := arm(c.bodyTimeout); t != nil {
+			defer t.Stop()
+		}
+	}
 	data, err := io.ReadAll(output.Body)
 	if err != nil {
 		stats.CountS3Get(accesslog.S3GetError)
-		return nil, "", err
+		return nil, "", timeoutErr(err, "body read", c.bodyTimeout)
 	}
 	stats.CountS3Get(accesslog.S3GetOK)
 

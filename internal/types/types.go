@@ -2,6 +2,7 @@ package types
 
 import (
 	"context"
+	"errors"
 
 	"image-proxy/internal/procopts"
 )
@@ -93,3 +94,10 @@ func FallbackAllowed(ctx context.Context) bool {
 	v, _ := ctx.Value(noFallbackKey{}).(bool)
 	return !v
 }
+
+// ErrFallbackUnavailable marks a read where the primary bucket answered
+// "not found" and the legacy fallback bucket then failed (timeout, 5xx).
+// The object may still exist elsewhere, so a caller trying several
+// candidate keys should go on to the next one, but must not treat the
+// object as missing.
+var ErrFallbackUnavailable = errors.New("legacy fallback bucket unavailable")

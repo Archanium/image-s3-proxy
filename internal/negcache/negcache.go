@@ -90,6 +90,19 @@ func (c *Cache) Add(key string) {
 	}
 }
 
+// Remove forgets key, so the next lookup asks storage again.
+func (c *Cache) Remove(key string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if el, ok := c.items[key]; ok {
+		c.order.Remove(el)
+		delete(c.items, key)
+	}
+}
+
 // Len returns the number of keys held, expired or not.
 func (c *Cache) Len() int {
 	if c == nil {

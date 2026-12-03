@@ -1011,8 +1011,8 @@ func TestErrorCaching(t *testing.T) {
 			}
 			// 404s are cached longer than other errors: a missing image
 			// stays missing, and every repeat used to cost S3 calls.
-			if got := w.Header().Get("Cache-Control"); got != "max-age=300" {
-				t.Errorf("Expected Cache-Control max-age=300, got %s", got)
+			if got := w.Header().Get("Cache-Control"); got != "max-age=60" {
+				t.Errorf("Expected Cache-Control max-age=60, got %s", got)
 			}
 		})
 	}

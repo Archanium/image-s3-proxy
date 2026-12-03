@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -68,7 +69,7 @@ func get(srv *Server, path string) *httptest.ResponseRecorder {
 
 const missingPath = "/123/2/images/products/100/100/gone.jpg.webp"
 
-func TestNegativeCache_SecondNotFoundMakesNoS3Calls(t *testing.T) {
+func TestNegativeCache_SecondNotFoundOnlyReadsTheVariant(t *testing.T) {
 	s3 := &countingS3{objects: map[string]string{}}
 	srv := NewServer(s3, resizeOK(), nil, "")
 	srv.SetNegativeCache(negcache.New(100, 10*time.Minute))
@@ -90,14 +91,16 @@ func TestNegativeCache_SecondNotFoundMakesNoS3Calls(t *testing.T) {
 	if w.Code != http.StatusNotFound {
 		t.Fatalf("second request: status %d, want 404", w.Code)
 	}
-	if got := s3.calls() - first; got != 0 {
-		t.Errorf("second 404 made %d S3 calls, want 0", got)
+	// Only the variant read: a variant rendered since must still be
+	// served. No candidate lookups.
+	if got := s3.calls() - first; got != 1 {
+		t.Errorf("second 404 made %d S3 calls, want 1 (the variant read)", got)
 	}
 	if !st.Snapshot().NegativeHit {
 		t.Error("second 404 not logged as negative_hit")
 	}
-	if got := w.Header().Get("Cache-Control"); got != "max-age=300" {
-		t.Errorf("Cache-Control = %q, want max-age=300", got)
+	if got := w.Header().Get("Cache-Control"); got != "max-age=60" {
+		t.Errorf("Cache-Control = %q, want max-age=60", got)
 	}
 }
 
@@ -254,5 +257,83 @@ func TestSingleflight_LeaderCancellationDoesNotFailFollowers(t *testing.T) {
 	st := accesslog.NewStats()
 	if accesslog.StatsFromContext(detach(accesslog.WithStats(ctx, st))) != st {
 		t.Error("detached context must keep the parent's values")
+	}
+}
+
+// fallbackDownS3 behaves like an origin client whose legacy fallback is
+// down: the first candidate (the only one allowed the fallback) fails with
+// ErrFallbackUnavailable, the others are plain not-found unless present.
+type fallbackDownS3 struct{ countingS3 }
+
+func (f *fallbackDownS3) Get(ctx context.Context, key string) ([]byte, string, error) {
+	if key == "123/catalog/products/images/gone.jpg" || key == "123/catalog/products/images/chair.jpg" {
+		atomic.AddInt32(&f.gets, 1)
+		return nil, "", fmt.Errorf("%w: timeout", types.ErrFallbackUnavailable)
+	}
+	return f.countingS3.Get(ctx, key)
+}
+
+func TestFallbackDown_LaterCandidateIsStillFound(t *testing.T) {
+	origin := &fallbackDownS3{countingS3{objects: map[string]string{
+		"123/images/products/chair.jpg": "orig", // a later candidate
+	}}}
+	srv := NewServer(origin, resizeOK(), nil, "")
+	srv.SetNegativeCache(negcache.New(100, 10*time.Minute))
+
+	w := get(srv, "/123/2/images/products/100/100/chair.jpg.webp")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d, want 200: the image exists under a later candidate", w.Code)
+	}
+}
+
+func TestFallbackDown_NothingFoundIs503AndNotRemembered(t *testing.T) {
+	origin := &fallbackDownS3{countingS3{objects: map[string]string{}}}
+	srv := NewServer(origin, resizeOK(), nil, "")
+	srv.SetNegativeCache(negcache.New(100, 10*time.Minute))
+
+	w := get(srv, missingPath)
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status %d, want 503: with the fallback down the image is not known to be missing", w.Code)
+	}
+	if srv.negative.Len() != 0 {
+		t.Errorf("negative cache holds %d keys, want 0", srv.negative.Len())
+	}
+}
+
+func TestNegativeCache_VariantRenderedSinceIsServed(t *testing.T) {
+	s3 := &countingS3{objects: map[string]string{}}
+	srv := NewServer(s3, resizeOK(), nil, "")
+	srv.SetNegativeCache(negcache.New(100, 10*time.Minute))
+
+	get(srv, missingPath)
+	// The prewarm worker renders the variant after the original arrives.
+	s3.set("123/2/images/products/100/100/gone.jpg.webp", "variant")
+
+	if w := get(srv, missingPath); w.Code != http.StatusOK || w.Body.String() != "variant" {
+		t.Errorf("got %d %q, want the rendered variant", w.Code, w.Body.String())
+	}
+}
+
+func TestNegativeCache_WorkerTriggerForgetsItsOriginals(t *testing.T) {
+	s3 := &countingS3{objects: map[string]string{}}
+	srv := NewServer(s3, resizeOK(), nil, "")
+	srv.worker.SetBatchLog(&syncBuffer{})
+	srv.SetNegativeCache(negcache.New(100, 10*time.Minute))
+
+	get(srv, missingPath)
+	if !srv.negative.Has(negOriginalKey("123/catalog/products/images/gone.jpg")) {
+		t.Fatal("setup: the original was not remembered as missing")
+	}
+
+	// The catalog system uploads the original and triggers a prewarm.
+	s3.set("123/catalog/products/images/gone.jpg", "orig")
+	w := httptest.NewRecorder()
+	srv.ServeHTTP(w, triggerRequest(`{"clientId":"123","images":["123/catalog/products/images/gone.jpg"],"sizes":[[300,0]],"formats":["avif"]}`))
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("trigger: %d", w.Code)
+	}
+
+	if w := get(srv, missingPath); w.Code != http.StatusOK {
+		t.Errorf("after the trigger: status %d, want 200 (the original is no longer known missing)", w.Code)
 	}
 }

@@ -99,12 +99,13 @@ Legacy fallback (origin-side migration):
 
 Server:
 - `PORT` — server port. Defaults to `8080`.
-- `S3_TIMEOUT` — cap on each S3 call (GET including the body, HEAD, PUT), SDK retries included. A Go duration (`5s`, `500ms`) or a number of seconds. Defaults to `5s`; `0` disables the cap. A timed-out read is an error, not a not-found, so it is never remembered by the negative cache.
-- `NEGATIVE_CACHE_TTL` — how long a missing image is remembered, so a repeated request is answered `404` without any S3 call. Same format as `S3_TIMEOUT`. Defaults to `10m`; `0` disables the cache. An original uploaded while its absence is remembered is served once the TTL runs out. Only a lookup where every candidate answered "not found" is remembered.
-- `NEGATIVE_CACHE_SIZE` — maximum number of remembered keys (least recently used are dropped). Defaults to `10000`; each missing request uses up to two keys (the URL and the original).
-- `NOT_FOUND_MAX_AGE` — `Cache-Control: max-age` in seconds on `404` responses. Defaults to `300`. Other errors keep `max-age=30`.
+- `S3_TIMEOUT` — cap on each S3 call until its response headers arrive (GET, HEAD, PUT), SDK retries included. A Go duration (`5s`, `500ms`) or a number of seconds. Defaults to `5s`; `0` disables the cap. A timed-out read is an error, not a not-found, so it is never remembered by the negative cache.
+- `S3_BODY_TIMEOUT` — separate cap on reading a GET response body, so a large original on a slow link is not cut off by the short call timeout (this applies to prewarm batches too). Same format. Defaults to `30s`; `0` disables the cap.
+- `NEGATIVE_CACHE_TTL` — how long a missing original is remembered. Same format as `S3_TIMEOUT`. Defaults to `10m`; `0` disables the cache. The stored variant is still read first, so a variant rendered in the meantime is served at once; only the candidate lookup for the original is skipped, so a repeated `404` costs one S3 call (the variant read) instead of dozens. A prewarm trigger (`POST /_/worker/trigger`) forgets the originals it names, so an uploaded image is found as soon as the catalog system triggers its prewarm; otherwise once the TTL runs out. Only a lookup where every candidate answered "not found" is remembered.
+- `NEGATIVE_CACHE_SIZE` — maximum number of remembered originals (least recently used are dropped). Defaults to `10000`.
+- `NOT_FOUND_MAX_AGE` — `Cache-Control: max-age` in seconds on `404` responses, i.e. how long a CDN may keep answering `404` after an image appears. Defaults to `60`. Other errors keep `max-age=30`.
 
-When a read of an original fails for a reason other than "not found" (a timeout, a 5xx), the lookup stops at that candidate and the request gets `503 Storage unavailable` with `max-age=30`, not a `404`: a storage outage must not be cached as a missing image, and trying the remaining candidates would only wait out one timeout each.
+When a read of an original fails in the origin bucket for a reason other than "not found" (a timeout, a 5xx), the lookup stops at that candidate and the request gets `503 Storage unavailable` with `max-age=30` and `Retry-After: 30`, not a `404`: a storage outage must not be cached as a missing image, and trying the remaining candidates would only wait out one timeout each. When only the legacy fallback bucket fails, the lookup goes on with the remaining candidates; if none has the image the answer is `503` too, and nothing is remembered.
 
 Concurrent requests for the same variant that is not yet rendered share one original lookup and one resize; the access log marks the requests that waited with `"flight_shared":true`.
 
@@ -451,7 +452,7 @@ are present on every line (zero or empty when the request did not touch S3):
 | `candidates_tried` | candidate keys tried for the original (resize, `/files/` and `/_p/` routes) |
 | `original_key` | the candidate the original was found under; empty when none was (a 404) |
 | `variant_hit` | where the variant came from: `r2` (cache bucket), `origin`, or `miss` (went on to resize). Empty when no stored variant was looked up: a URL that matches no route, a `/_p/` passthrough, the worker trigger |
-| `negative_hit` | `true` when the `404` came from the negative cache, without S3 calls |
+| `negative_hit` | `true` when the `404` came from the negative cache, without looking up the original |
 | `flight_shared` | `true` when the request waited for another request's identical resize; its S3 counters are then zero |
 
 ### Worker batch log

@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"log"
 	"net/http"
 	"time"
@@ -99,8 +100,9 @@ func (s *Server) readOriginal(ctx context.Context, key string) ([]byte, string, 
 // counted as the request's candidates_tried, and the key that hit is
 // logged as original_key. When none resolves, the last error is returned,
 // and allNotFound reports whether every candidate answered "not found".
-// The first read that fails for another reason ends the search with
-// allNotFound false.
+// A failure of the primary storage ends the search with allNotFound
+// false. A failure of only the legacy fallback bucket does not: the search
+// goes on, and allNotFound is false if nothing is found.
 //
 // Only the first candidate may read through to the legacy fallback
 // bucket, unless fallbackAllCandidates is set: the old bucket's images
@@ -120,10 +122,18 @@ func (s *Server) readFirstOriginal(ctx context.Context, keys []string) (data []b
 			stats.SetOriginalKey(k)
 			return data, contentType, k, false, nil
 		}
+		if errors.Is(err, types.ErrFallbackUnavailable) {
+			// The primary bucket answered "not found" for this candidate;
+			// only the legacy bucket failed. The image may well be under a
+			// later candidate, so go on, but it is no longer known to be
+			// missing.
+			allNotFound = false
+			continue
+		}
 		if !isNotFoundErr(err) {
-			// Storage failed (timeout, 5xx), so the later candidates would
-			// most likely fail the same way, each after its own timeout.
-			// Stop, and let the caller answer 503 rather than 404.
+			// The primary storage failed (timeout, 5xx), so the later
+			// candidates would most likely fail the same way, each after
+			// its own timeout. Stop, and let the caller answer 503.
 			return nil, "", "", false, err
 		}
 	}

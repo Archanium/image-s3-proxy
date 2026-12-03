@@ -3,6 +3,7 @@ package s3
 import (
 	"context"
 	"errors"
+	"io"
 	"testing"
 	"time"
 
@@ -111,3 +112,69 @@ func TestGet_WithoutFallbackSkipsFallbackBucket(t *testing.T) {
 }
 
 func errNoSuchKeyTyped() error { return &s3types.NoSuchKey{} }
+
+func TestGet_FallbackFailureIsMarked(t *testing.T) {
+	primary := &Client{client: &mockS3API{getFunc: getByKey(map[string]string{}), putFunc: noopPut}, bucket: "p"}
+	fallback := &Client{client: &mockS3API{getFunc: hangingGet}, bucket: "f"}
+	fallback.SetTimeout(20 * time.Millisecond)
+	primary.SetFallback(fallback)
+
+	_, _, err := primary.Get(context.Background(), "13/a.jpg")
+	if !errors.Is(err, types.ErrFallbackUnavailable) {
+		t.Errorf("err = %v, want ErrFallbackUnavailable", err)
+	}
+	if isNotFound(err) {
+		t.Error("a fallback failure must not look like a not-found")
+	}
+}
+
+// slowBody delivers its bytes in chunks with a pause between them, and
+// stops with ctx's error once ctx ends, like an HTTP body.
+type slowBody struct {
+	ctx    context.Context
+	chunks int
+	pause  time.Duration
+}
+
+func (b *slowBody) Read(p []byte) (int, error) {
+	if b.chunks == 0 {
+		return 0, io.EOF
+	}
+	select {
+	case <-time.After(b.pause):
+	case <-b.ctx.Done():
+		return 0, b.ctx.Err()
+	}
+	b.chunks--
+	p[0] = 'x'
+	return 1, nil
+}
+func (b *slowBody) Close() error { return nil }
+
+func slowBodyGet(chunks int, pause time.Duration) func(ctx context.Context, params *s3.GetObjectInput, optFns ...func(*s3.Options)) (*s3.GetObjectOutput, error) {
+	return func(ctx context.Context, params *s3.GetObjectInput, optFns ...func(*s3.Options)) (*s3.GetObjectOutput, error) {
+		return &s3.GetObjectOutput{Body: &slowBody{ctx: ctx, chunks: chunks, pause: pause}}, nil
+	}
+}
+
+func TestGet_BodyHasItsOwnTimeout(t *testing.T) {
+	// 5 chunks × 20 ms = 100 ms of body: longer than the 30 ms call
+	// timeout, shorter than the 500 ms body timeout.
+	c := &Client{client: &mockS3API{getFunc: slowBodyGet(5, 20*time.Millisecond)}, bucket: "b"}
+	c.SetTimeout(30 * time.Millisecond)
+	c.SetBodyTimeout(500 * time.Millisecond)
+	data, _, err := c.Get(context.Background(), "13/big.jpg")
+	if err != nil {
+		t.Fatalf("a slow but steady body was cut off: %v", err)
+	}
+	if len(data) != 5 {
+		t.Errorf("read %d bytes, want 5", len(data))
+	}
+
+	// The body timeout still applies.
+	c.SetBodyTimeout(50 * time.Millisecond)
+	_, _, err = c.Get(context.Background(), "13/big.jpg")
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("err = %v, want DeadlineExceeded from the body timeout", err)
+	}
+}
