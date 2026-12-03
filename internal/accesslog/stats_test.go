@@ -58,7 +58,6 @@ func TestStatsFromContext_RoundTripAndFallback(t *testing.T) {
 	if StatsFromContext(ctx) != s {
 		t.Error("StatsFromContext did not return the stored Stats")
 	}
-	if StatsFromContext(context.Background()) == nil {
-		t.Error("StatsFromContext without Stats returned nil")
-	}
+	// Without Stats the result is nil, and every method is a no-op on it.
+	StatsFromContext(context.Background()).CountS3Get(S3GetOK)
 }

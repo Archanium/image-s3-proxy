@@ -26,6 +26,17 @@ type s3API interface {
 	PutObject(ctx context.Context, params *s3.PutObjectInput, optFns ...func(*s3.Options)) (*s3.PutObjectOutput, error)
 }
 
+// API is the subset of the SDK's S3 client that Client uses. Exported so
+// other packages' tests can build a Client over a fake (NewFromAPI).
+type API = s3API
+
+// NewFromAPI returns a Client for bucket that talks to api. Production code
+// uses NewClient; this is for tests that need a real Client (fallback,
+// stats, timings) over a fake transport.
+func NewFromAPI(api API, bucket string) *Client {
+	return &Client{client: api, bucket: bucket}
+}
+
 type Client struct {
 	client         s3API
 	bucket         string

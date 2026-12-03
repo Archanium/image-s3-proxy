@@ -147,15 +147,13 @@ func WithStats(ctx context.Context, s *Stats) context.Context {
 	return context.WithValue(ctx, statsCtxKey{}, s)
 }
 
-// StatsFromContext returns the *Stats stored in ctx, or a fresh throwaway
-// Stats when none is present (worker goroutines, unit tests without the
-// middleware). The result is never nil.
+// StatsFromContext returns the *Stats stored in ctx, or nil when none is
+// present (worker goroutines, unit tests without the middleware). Every
+// method is a no-op on nil, so callers need no check.
 func StatsFromContext(ctx context.Context) *Stats {
 	if ctx == nil {
-		return NewStats()
+		return nil
 	}
-	if s, ok := ctx.Value(statsCtxKey{}).(*Stats); ok && s != nil {
-		return s
-	}
-	return NewStats()
+	s, _ := ctx.Value(statsCtxKey{}).(*Stats)
+	return s
 }

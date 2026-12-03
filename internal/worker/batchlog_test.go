@@ -66,7 +66,7 @@ func TestProcessBatch_LogsOneJSONLinePerBatch(t *testing.T) {
 		"outputs":         float64(6), // 3 images × 1 size × 2 formats
 		"outputs_saved":   float64(2), // a.jpg avif, b.jpg webp
 		"outputs_skipped": float64(1), // a.jpg webp already existed
-		"outputs_failed":  float64(1), // third resize fails (b.jpg avif)
+		"outputs_failed":  float64(3), // missing.jpg's two outputs, and the third resize (b.jpg avif)
 	}
 	for k, v := range wantExact {
 		if e[k] != v {
@@ -85,5 +85,51 @@ func TestProcessBatch_LogsOneJSONLinePerBatch(t *testing.T) {
 	// may exceed the rounded total by up to a millisecond or two.
 	if e["duration_s"].(float64)+0.002 < e["s3_get_s"].(float64)+e["resize_s"].(float64) {
 		t.Errorf("duration_s %v is less than its parts", e["duration_s"])
+	}
+}
+
+func TestProcessBatch_OutputCountersAddUp(t *testing.T) {
+	failWrites := errors.New("write failed")
+	tests := []struct {
+		name       string
+		getErr     bool
+		putErr     error
+		destPutErr error
+		wantSaved  int
+		wantFailed int
+	}{
+		{name: "original missing: all outputs fail", getErr: true, wantFailed: 4},
+		{name: "every write fails: outputs fail", putErr: failWrites, destPutErr: failWrites, wantFailed: 4},
+		{name: "one side fails: still saved", putErr: failWrites, wantSaved: 4},
+		{name: "all good", wantSaved: 4},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			origin := &mockS3Client{
+				getFunc: func(ctx context.Context, key string) ([]byte, string, error) {
+					if tt.getErr {
+						return nil, "", errors.New("NoSuchKey")
+					}
+					return []byte("orig"), "image/jpeg", nil
+				},
+				putFunc: func(ctx context.Context, key string, data []byte, contentType string) error { return tt.putErr },
+			}
+			dest := &mockS3Client{putFunc: func(ctx context.Context, key string, data []byte, contentType string) error { return tt.destPutErr }}
+			w := NewWorker(origin, dest, &mockResizer{}, nil, "avif", false)
+			var buf bytes.Buffer
+			w.SetBatchLog(&buf)
+			_ = w.ProcessBatch(context.Background(), BatchRequest{
+				ClientID: "39", Version: 3, Images: []string{"a.jpg", "b.jpg"},
+				Sizes: [][]int{{100, 0}}, Formats: []string{"avif", "webp"},
+			})
+			var e map[string]float64
+			_ = json.Unmarshal(bytes.TrimSpace(buf.Bytes()), &e)
+			if int(e["outputs_saved"]) != tt.wantSaved || int(e["outputs_failed"]) != tt.wantFailed {
+				t.Errorf("saved=%v failed=%v, want %d/%d", e["outputs_saved"], e["outputs_failed"], tt.wantSaved, tt.wantFailed)
+			}
+			if e["outputs_saved"]+e["outputs_skipped"]+e["outputs_failed"] != e["outputs"] {
+				t.Errorf("counters do not add up: %v", e)
+			}
+		})
 	}
 }

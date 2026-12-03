@@ -112,6 +112,9 @@ func (w *Worker) ProcessBatch(ctx context.Context, req BatchRequest) error {
 		if err != nil {
 			log.Printf("Worker: failed to get original %s: %v — skipping image", origKey, err)
 			st.imagesFailed++
+			// Every output of an image without its original failed, so
+			// saved + skipped + failed always adds up to outputs.
+			st.failed += len(effectiveSizes) * len(req.Formats)
 			continue
 		}
 		origFilename := filepath.Base(origKey)
@@ -149,7 +152,10 @@ func (b *batchStats) track(into *time.Duration, fn func() error) error {
 // batchLogEntry is the JSON line logged once per batch. type=worker sets
 // it apart from the access log lines on the same stream. images and
 // outputs are what the batch asked for; the *_failed, outputs_saved and
-// outputs_skipped counters say what became of them.
+// outputs_skipped counters say what became of them, and
+// outputs_saved + outputs_skipped + outputs_failed = outputs. An output
+// fails when its original could not be read, its resize failed, or every
+// write of it failed; it is saved when at least one write succeeded.
 type batchLogEntry struct {
 	Timestamp      string  `json:"@timestamp"`
 	Type           string  `json:"type"`
@@ -253,17 +259,27 @@ func (w *Worker) processOutput(ctx context.Context, st *batchStats, data []byte,
 
 	// Dual-write when origin and dest are distinct (split mode); otherwise
 	// a single write. Per-side failures are logged but never abort.
+	// The output counts as saved when at least one write succeeded.
+	saved := false
 	if err := st.track(&st.s3Put, func() error {
 		return w.s3Client.Put(ctx, thumbKey, resizedData, contentType)
 	}); err != nil {
 		log.Printf("Worker: failed to save %s to origin: %v", thumbKey, err)
+	} else {
+		saved = true
 	}
 	if w.destS3Client != nil && w.destS3Client != w.s3Client {
 		if err := st.track(&st.s3Put, func() error {
 			return w.destS3Client.Put(ctx, thumbKey, resizedData, contentType)
 		}); err != nil {
 			log.Printf("Worker: failed to save %s to cache: %v", thumbKey, err)
+		} else {
+			saved = true
 		}
+	}
+	if !saved {
+		st.failed++
+		return
 	}
 	st.outputsSaved++
 	log.Printf("Worker: saved %s", thumbKey)

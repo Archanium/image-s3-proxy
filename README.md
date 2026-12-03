@@ -424,7 +424,10 @@ additions specific to this Go origin:
   without the client id) and `s3-put-fallback` (copying a fallback hit into
   the origin bucket). Phases are exclusive: fallback time is not also counted
   in the `s3-get` or `s3-get-origin` phase that triggered it, so the phases
-  still add up to `upstream.responseTime`. Future phase names added via
+  still add up to `upstream.responseTime`. When comparing with logs from
+before the fallback phases existed, add `s3-get-fallback*` and
+`s3-put-fallback` back to `s3-get` / `s3-get-origin`: those two phases
+dropped by exactly that amount. Future phase names added via
   `s.time(ctx, "...", ...)` flow through automatically.
 
 Seven flat keys after `timings` say why a request took the time it did. They
@@ -438,7 +441,7 @@ are present on every line (zero or empty when the request did not touch S3):
 | `s3_retries` | SDK retry attempts beyond each call's first |
 | `candidates_tried` | candidate keys tried for the original (resize, `/files/` and `/_p/` routes) |
 | `original_key` | the candidate the original was found under; empty when none was (a 404) |
-| `variant_hit` | where the variant came from: `r2` (cache bucket), `origin`, or `miss` (went on to resize) |
+| `variant_hit` | where the variant came from: `r2` (cache bucket), `origin`, or `miss` (went on to resize). Empty when no stored variant was looked up: a URL that matches no route, a `/_p/` passthrough, the worker trigger |
 
 ### Worker batch log
 
