@@ -141,16 +141,23 @@ func (s *Server) handleParams(w http.ResponseWriter, r *http.Request, key string
 		return
 	}
 
-	var resized []byte
-	err = s.time(ctx, "resize", func() error {
-		var e error
-		resized, contentType, e = s.resizer.Resize(data, types.ImageOptions{
-			Format:     src.format,
-			Processing: &opts,
-		})
-		return e
+	resized, contentType, err := s.resize(ctx, data, types.ImageOptions{
+		Format:     src.format,
+		Processing: &opts,
 	})
-	if err != nil {
+	switch {
+	case err == nil:
+	case ctx.Err() != nil:
+		// The client went away while the request waited for a slot or
+		// resized: not a server error.
+		log.Printf("param route: client gave up on %s: %v", key, ctx.Err())
+		w.WriteHeader(statusClientClosedRequest)
+		return
+	case errors.Is(err, errResizeBusy):
+		log.Printf("param route: no resize slot for %s within %s", key, s.resizeWaitTimeout)
+		s.httpError(w, "Busy", http.StatusServiceUnavailable)
+		return
+	default:
 		log.Printf("param route: resize error for %s: %v", key, err)
 		s.httpError(w, "Resize error", http.StatusInternalServerError)
 		return

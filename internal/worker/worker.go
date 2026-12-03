@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"image-proxy/internal/limiter"
 	"image-proxy/internal/types"
 	"io"
 	"log"
@@ -24,6 +25,20 @@ type Worker struct {
 	// batchLog receives one JSON line per batch (see batchLogEntry).
 	// Defaults to stdout, next to the access log.
 	batchLog *log.Logger
+
+	// limiter bounds resizes; the worker takes its slots from the worker
+	// share. Nil means unlimited.
+	limiter *limiter.Limiter
+}
+
+// DefaultSizeCount is how many sizes a batch without its own sizes makes.
+func (w *Worker) DefaultSizeCount() int {
+	return len(w.sizes)
+}
+
+// SetLimiter makes every resize wait for a worker slot in l.
+func (w *Worker) SetLimiter(l *limiter.Limiter) {
+	w.limiter = l
 }
 
 // SetBatchLog redirects the per-batch JSON log line. Used by tests.
@@ -138,6 +153,7 @@ func (w *Worker) ProcessBatch(ctx context.Context, req BatchRequest) error {
 type batchStats struct {
 	start                                time.Time
 	resize, s3Get, s3Head, s3Put         time.Duration
+	resizeWait                           time.Duration
 	imagesFailed                         int
 	outputsSaved, outputsSkipped, failed int
 }
@@ -172,6 +188,7 @@ type batchLogEntry struct {
 	S3GetS         float64 `json:"s3_get_s"`
 	S3HeadS        float64 `json:"s3_head_s"`
 	S3PutS         float64 `json:"s3_put_s"`
+	ResizeWaitMs   float64 `json:"resize_wait_ms"`
 	DurationS      float64 `json:"duration_s"`
 }
 
@@ -192,6 +209,7 @@ func (w *Worker) logBatch(req BatchRequest, outputs int, st *batchStats) {
 		S3GetS:         seconds(st.s3Get),
 		S3HeadS:        seconds(st.s3Head),
 		S3PutS:         seconds(st.s3Put),
+		ResizeWaitMs:   math.Round(float64(st.resizeWait.Microseconds())/100) / 10,
 		DurationS:      seconds(time.Since(st.start)),
 	})
 	if err != nil {
@@ -218,13 +236,23 @@ func (w *Worker) processOutput(ctx context.Context, st *batchStats, data []byte,
 		IsAnimated: true,
 	}
 
+	release, wait, err := w.limiter.AcquireWorker(ctx)
+	st.resizeWait += wait
+	if err != nil {
+		log.Printf("Worker: no resize slot for %s @ %dx%d.%s: %v", origFilename, width, height, format, err)
+		st.failed++
+		return
+	}
 	var resizedData []byte
 	var contentType string
-	err := st.track(&st.resize, func() error {
-		var e error
-		resizedData, contentType, e = w.resizer.Resize(data, opts)
-		return e
-	})
+	err = func() error {
+		defer release() // freed even if the resize panics
+		return st.track(&st.resize, func() error {
+			var e error
+			resizedData, contentType, e = w.resizer.Resize(data, opts)
+			return e
+		})
+	}()
 	if err != nil {
 		log.Printf("Worker: resize %s @ %dx%d.%s failed: %v", origFilename, width, height, format, err)
 		st.failed++

@@ -50,6 +50,9 @@ type Entry struct {
 	VariantHit      string `json:"variant_hit"`
 	NegativeHit     bool   `json:"negative_hit"`
 	FlightShared    bool   `json:"flight_shared"`
+	// ResizeWaitMs is how long the request waited for a resize slot, in
+	// milliseconds with one decimal. It is not part of any phase.
+	ResizeWaitMs float64 `json:"resize_wait_ms"`
 }
 
 // EntryExtra carries the per-request correlation identifier.

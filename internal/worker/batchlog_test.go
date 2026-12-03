@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"image-proxy/internal/limiter"
 	"image-proxy/internal/types"
 )
 
@@ -131,5 +132,29 @@ func TestProcessBatch_OutputCountersAddUp(t *testing.T) {
 				t.Errorf("counters do not add up: %v", e)
 			}
 		})
+	}
+}
+
+func TestProcessBatch_LogsResizeWait(t *testing.T) {
+	s3 := &mockS3Client{getFunc: newGet([]byte("orig"), "image/jpeg")}
+	w := NewWorker(s3, nil, &mockResizer{}, nil, "avif", false)
+	l := limiter.New(1, 1)
+	w.SetLimiter(l)
+	var buf bytes.Buffer
+	w.SetBatchLog(&buf)
+
+	// Hold the only slot for a while, as an HTTP request would.
+	release, _, _ := l.AcquireHTTP(context.Background())
+	go func() { time.Sleep(30 * time.Millisecond); release() }()
+
+	_ = w.ProcessBatch(context.Background(), BatchRequest{
+		ClientID: "39", Version: 3, Images: []string{"a.jpg"}, Sizes: [][]int{{100, 0}}, Formats: []string{"avif"},
+	})
+	var e map[string]interface{}
+	if err := json.Unmarshal(bytes.TrimSpace(buf.Bytes()), &e); err != nil {
+		t.Fatal(err)
+	}
+	if wait, _ := e["resize_wait_ms"].(float64); wait < 20 {
+		t.Errorf("resize_wait_ms = %v, want >= ~30", e["resize_wait_ms"])
 	}
 }

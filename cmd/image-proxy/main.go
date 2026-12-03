@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"image-proxy/internal/accesslog"
+	"image-proxy/internal/limiter"
 	"image-proxy/internal/negcache"
 	"image-proxy/internal/resizer"
 	"image-proxy/internal/s3"
@@ -144,6 +145,10 @@ func main() {
 		cacheClient = built
 	}
 
+	// VIPS_CONCURRENCY is libvips' thread count per operation; unset (0)
+	// lets libvips use one thread per core it sees. With several resizes
+	// at once (RESIZE_CONCURRENCY) the two multiply.
+	log.Printf("libvips concurrency per operation: %d (0 = libvips default)", concurrency)
 	imgResizer := resizer.NewResizer()
 	imgResizer.Startup(debug, concurrency, maxCacheMem, maxCacheSize)
 	defer imgResizer.Shutdown()
@@ -169,6 +174,29 @@ func main() {
 	}
 
 	srv.SetNotFoundMaxAge(envInt("NOT_FOUND_MAX_AGE", server.DefaultNotFoundMaxAge))
+
+	// RESIZE_CONCURRENCY bounds resizes running at once, HTTP and prewarm
+	// together; it defaults to the CPUs this process may use: the cgroup
+	// limit when set, otherwise every core of the host. Without a CPU limit
+	// on the pod, set it (and VIPS_CONCURRENCY) explicitly. WORKER_RESIZE_CONCURRENCY is the prewarm worker's
+	// share of those slots (default half), so HTTP always has the rest.
+	resizeSlots := envInt("RESIZE_CONCURRENCY", limiter.CPUs())
+	workerSlots := envInt("WORKER_RESIZE_CONCURRENCY", limiter.DefaultWorkerShare(resizeSlots))
+	if lim := limiter.New(resizeSlots, workerSlots); lim != nil {
+		srv.SetResizeLimiter(lim)
+		log.Printf("resize limit: %d at once, of which the worker may use %d", lim.Total(), lim.WorkerMax())
+	} else {
+		log.Printf("resize limit: DISABLED (RESIZE_CONCURRENCY=0)")
+	}
+
+	// Prewarm batches queue up to WORKER_QUEUE_OUTPUTS outputs and run a
+	// few at a time (WORKER_BATCH_CONCURRENCY); a full queue answers 503.
+	// An HTTP resize waits at most RESIZE_WAIT_TIMEOUT for a slot.
+	srv.SetWorkerQueue(
+		envInt("WORKER_QUEUE_OUTPUTS", server.DefaultWorkerQueueOutputs),
+		envInt("WORKER_BATCH_CONCURRENCY", server.DefaultWorkerBatches),
+	)
+	srv.SetResizeWaitTimeout(envDuration("RESIZE_WAIT_TIMEOUT", server.DefaultResizeWaitTimeout))
 
 	// Optional bearer-token auth on POST /_/worker/trigger. When the env
 	// var is unset or empty, the trigger endpoint stays unauthenticated
