@@ -190,9 +190,9 @@ func (s *Server) backfill(key string, data []byte, contentType string) {
 		log.Printf("cache backfill skipped for %s: %d backfills already in flight", key, cap(s.backfillSlots))
 		return
 	}
-	s.backfills.Add(1)
+	s.startPending(key)
 	go func() {
-		defer s.backfills.Done()
+		defer s.endPending(key)
 		defer func() { <-s.backfillSlots }()
 		ctx, cancel := context.WithTimeout(context.Background(), backfillTimeout)
 		defer cancel()

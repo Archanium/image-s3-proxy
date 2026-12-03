@@ -157,3 +157,44 @@ func TestDrain_WaitsForBackgroundWrites(t *testing.T) {
 		t.Error("Drain returned before the origin put completed")
 	}
 }
+
+func TestDrain_TimeoutLogsWhatIsStillRunning(t *testing.T) {
+	var logBuf syncBuffer
+	log.SetOutput(&logBuf)
+	t.Cleanup(func() { log.SetOutput(io.Discard) })
+
+	release := make(chan struct{})
+	defer close(release)
+	srv := makeResizeFixture(t, CacheModeLive, "123/catalog/products/images/test-image.jpg",
+		func(ctx context.Context, key string, data []byte, contentType string) error {
+			<-release
+			return nil
+		},
+		func(ctx context.Context, key string, data []byte, contentType string) error { return nil })
+	srv.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", liveVariantPath, nil))
+
+	short, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if err := srv.Drain(short); err == nil {
+		t.Fatal("Drain returned before the write finished")
+	}
+	if got := logBuf.String(); !strings.Contains(got, "1 writes still running") || !strings.Contains(got, "123/2/images/products/100/100/test-image.jpg.webp") {
+		t.Errorf("Drain timeout log should name the count and the key; got:\n%s", got)
+	}
+}
+
+func TestLiveMode_SynchronousFallbackIsLogged(t *testing.T) {
+	var logBuf syncBuffer
+	log.SetOutput(&logBuf)
+	t.Cleanup(func() { log.SetOutput(io.Discard) })
+
+	srv := makeResizeFixture(t, CacheModeLive, "123/catalog/products/images/test-image.jpg",
+		func(ctx context.Context, key string, data []byte, contentType string) error { return nil },
+		func(ctx context.Context, key string, data []byte, contentType string) error { return nil })
+	srv.originWriteSlots = make(chan struct{}, 1)
+	srv.originWriteSlots <- struct{}{}
+	srv.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", liveVariantPath, nil))
+	if !strings.Contains(logBuf.String(), "runs in the request") {
+		t.Errorf("the synchronous fallback should be logged; got:\n%s", logBuf.String())
+	}
+}

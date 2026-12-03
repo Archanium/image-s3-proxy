@@ -290,6 +290,16 @@ func main() {
 		log.Fatalf("Server failed: %v", err)
 	case <-stop.Done():
 	}
+	// A second signal now ends the process at once.
+	cancelSignals()
+
+	// SHUTDOWN_DELAY keeps serving for a while after SIGTERM, so the
+	// endpoint removal reaches the ingress first. Off by default: the k3s
+	// deployment already sleeps in a preStop hook before SIGTERM.
+	if delay := envDuration("SHUTDOWN_DELAY", 0); delay > 0 {
+		log.Printf("Shutting down in %s (SHUTDOWN_DELAY)", delay)
+		time.Sleep(delay)
+	}
 
 	shutdownTimeout := envDuration("SHUTDOWN_TIMEOUT", 25*time.Second)
 	log.Printf("Shutting down: waiting up to %s for requests and background writes", shutdownTimeout)

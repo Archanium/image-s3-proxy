@@ -118,6 +118,8 @@ type Server struct {
 	backfillSlots    chan struct{}
 	originWriteSlots chan struct{}
 	backfills        sync.WaitGroup
+	pendingMu        sync.Mutex
+	pending          map[string]int // key → writes running after the response
 
 	// negative remembers requests and originals known to be missing, so a
 	// repeated 404 costs no S3 calls (see missing.go). Nil disables it.
