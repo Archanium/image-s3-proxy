@@ -81,7 +81,9 @@ func TestProcessBatch_LogsOneJSONLinePerBatch(t *testing.T) {
 	if e["s3_get_s"].(float64) <= 0 || e["resize_s"].(float64) <= 0 {
 		t.Errorf("s3_get_s and resize_s must be measured; got %v / %v", e["s3_get_s"], e["resize_s"])
 	}
-	if e["duration_s"].(float64) < e["s3_get_s"].(float64)+e["resize_s"].(float64) {
+	// Each field is rounded to the millisecond on its own, so the parts
+	// may exceed the rounded total by up to a millisecond or two.
+	if e["duration_s"].(float64)+0.002 < e["s3_get_s"].(float64)+e["resize_s"].(float64) {
 		t.Errorf("duration_s %v is less than its parts", e["duration_s"])
 	}
 }
