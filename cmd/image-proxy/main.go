@@ -14,7 +14,9 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"strconv"
+	"syscall"
 	"time"
 )
 
@@ -268,10 +270,38 @@ func main() {
 	accessLogger := accesslog.NewLogger(os.Stdout)
 	handler := accesslog.Middleware(srv, accessLogger, upstreamHost)
 
-	log.Printf("Starting image proxy on port %s (cache mode: %s)", port, mode)
-	if err := http.ListenAndServe(":"+port, handler); err != nil {
+	// Graceful shutdown: on SIGTERM (a pod being replaced) stop accepting
+	// requests, let in-flight ones finish, then wait for the origin writes
+	// and cache backfills that run after their responses. Both share
+	// SHUTDOWN_TIMEOUT, which should stay below the pod's termination
+	// grace period (30s by default).
+	httpServer := &http.Server{Addr: ":" + port, Handler: handler}
+	stop, cancelSignals := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer cancelSignals()
+
+	serveErr := make(chan error, 1)
+	go func() {
+		log.Printf("Starting image proxy on port %s (cache mode: %s)", port, mode)
+		serveErr <- httpServer.ListenAndServe()
+	}()
+
+	select {
+	case err := <-serveErr:
 		log.Fatalf("Server failed: %v", err)
+	case <-stop.Done():
 	}
+
+	shutdownTimeout := envDuration("SHUTDOWN_TIMEOUT", 25*time.Second)
+	log.Printf("Shutting down: waiting up to %s for requests and background writes", shutdownTimeout)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+	if err := httpServer.Shutdown(shutdownCtx); err != nil {
+		log.Printf("HTTP shutdown: %v", err)
+	}
+	if err := srv.Drain(shutdownCtx); err != nil {
+		log.Printf("Background writes still running at shutdown: %v", err)
+	}
+	log.Printf("Shutdown complete")
 }
 
 // envDuration reads a Go duration ("5s", "10m") from name, or def when

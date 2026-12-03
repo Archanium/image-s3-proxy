@@ -28,7 +28,7 @@ func Middleware(next http.Handler, logger *Logger, upstreamHost string) http.Han
 
 		t := NewTimings()
 		st := NewStats()
-		ctx := WithStats(WithTimings(r.Context(), t), st)
+		ctx := WithCorrelationID(WithStats(WithTimings(r.Context(), t), st), correlationID)
 		rr := newResponseRecorder(w, t)
 		next.ServeHTTP(rr, r.WithContext(ctx))
 

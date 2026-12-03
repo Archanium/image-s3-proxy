@@ -54,7 +54,7 @@ The proxy supports two storage topologies:
 |--------------|---------------------|--------------------|
 | `off`        | origin (= the only bucket) | origin |
 | `shadow`     | origin              | both — origin first, then cache (populate cache without affecting reads) |
-| `live`       | cache               | both — cache first, then origin (cache is primary; origin is belt-and-suspenders) |
+| `live`       | cache               | both — cache before the response, origin after it in the background (cache is primary; origin is belt-and-suspenders) |
 
 Recommended migration sequence:
 1. Deploy with `CACHE_MODE=off`. No-op.
@@ -99,6 +99,7 @@ Legacy fallback (origin-side migration):
 
 Server:
 - `PORT` — server port. Defaults to `8080`.
+- `SHUTDOWN_TIMEOUT` — on `SIGTERM`/`SIGINT` the server stops accepting requests, lets in-flight ones finish, and waits for the writes that run after a response (origin copies in live mode, cache backfills). Both steps share this budget. Defaults to `25s`; keep it below the pod's termination grace period.
 - `S3_TIMEOUT` — cap on each S3 call until its response headers arrive (GET, HEAD, PUT), SDK retries included. A Go duration (`5s`, `500ms`) or a number of seconds. Defaults to `5s`; `0` disables the cap. A timed-out read is an error, not a not-found, so it is never remembered by the negative cache.
 - `S3_BODY_TIMEOUT` — separate cap on reading a GET response body, so a large original on a slow link is not cut off by the short call timeout (this applies to prewarm batches too). Same format. Defaults to `30s`; `0` disables the cap.
 - `NEGATIVE_CACHE_TTL` — how long a missing original is remembered. Same format as `S3_TIMEOUT`. Defaults to `10m`; `0` disables the cache. The stored variant is still read first, so a variant rendered in the meantime is served at once; only the candidate lookup for the original is skipped, so a repeated `404` costs one S3 call (the variant read) instead of dozens. A prewarm trigger (`POST /_/worker/trigger`) forgets the originals it names, so an uploaded image is found as soon as the catalog system triggers its prewarm; otherwise once the TTL runs out. Only a lookup where every candidate answered "not found" is remembered.
@@ -440,7 +441,10 @@ additions specific to this Go origin:
   header, formatted for log shippers. The key is always present (`{}` on
   requests where no phases ran); only phases that actually executed appear
   inside. Phase keys are: `s3-get`, `resize`, `s3-put` (off-mode),
-  `s3-put-cache` / `s3-put-origin` (shadow/live modes), `s3-get-origin`
+  `s3-put-cache` / `s3-put-origin` (shadow mode; in live mode only
+  `s3-put-cache`, because the origin copy is written after the response —
+  unless all 32 background-write slots are busy, in which case it is written
+  in the request and timed as `s3-put-origin`), `s3-get-origin`
   (live mode: the origin read after a cache miss), and the legacy-bucket
   fallback: `s3-get-fallback` (full key), `s3-get-fallback-stripped` (key
   without the client id) and `s3-put-fallback` (copying a fallback hit into
