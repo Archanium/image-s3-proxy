@@ -5,6 +5,8 @@ import (
 	"log"
 	"net/http"
 	"time"
+
+	"image-proxy/internal/accesslog"
 )
 
 // defaultBackfillSlots bounds how many cache backfills may be in flight at
@@ -29,10 +31,23 @@ const backfillTimeout = 30 * time.Second
 // The returned error follows the old single read: nil means serve the
 // bytes, a not-found error means a clean miss (go on to resize), and any
 // other error is a failed read the caller logs and falls through on.
+//
+// The outcome is recorded as the request's variant_hit: "r2" when the cache
+// bucket answered, "origin" when the origin bucket did, "miss" otherwise.
 func (s *Server) readCached(ctx context.Context, r *http.Request, key string) ([]byte, string, error) {
+	stats := accesslog.StatsFromContext(ctx)
 	readClient := s.effectiveReadClient(r)
 	if s.readsThroughToOrigin(readClient) {
-		return s.readThrough(ctx, key)
+		data, contentType, fromOrigin, err := s.readThrough(ctx, key)
+		switch {
+		case err != nil:
+			stats.SetVariantHit(accesslog.VariantHitMiss)
+		case fromOrigin:
+			stats.SetVariantHit(accesslog.VariantHitOrigin)
+		default:
+			stats.SetVariantHit(accesslog.VariantHitCache)
+		}
+		return data, contentType, err
 	}
 	var data []byte
 	var contentType string
@@ -41,6 +56,14 @@ func (s *Server) readCached(ctx context.Context, r *http.Request, key string) ([
 		data, contentType, e = readClient.Get(ctx, key)
 		return e
 	})
+	switch {
+	case err != nil:
+		stats.SetVariantHit(accesslog.VariantHitMiss)
+	case readClient == s.cacheClient && s.cacheClient != s.originClient:
+		stats.SetVariantHit(accesslog.VariantHitCache)
+	default:
+		stats.SetVariantHit(accesslog.VariantHitOrigin)
+	}
 	return data, contentType, err
 }
 
@@ -57,7 +80,8 @@ func (s *Server) readCached(ctx context.Context, r *http.Request, key string) ([
 // in practice.
 func (s *Server) readOriginal(ctx context.Context, key string) ([]byte, string, error) {
 	if s.mode == CacheModeLive && s.cacheClient != s.originClient {
-		return s.readThrough(ctx, key)
+		data, contentType, _, err := s.readThrough(ctx, key)
+		return data, contentType, err
 	}
 	var data []byte
 	var contentType string
@@ -69,19 +93,37 @@ func (s *Server) readOriginal(ctx context.Context, key string) ([]byte, string, 
 	return data, contentType, err
 }
 
-// readThrough reads key from the cache, falls back to the origin when the
-// cache misses or fails, and copies the object into the cache after a clean
-// miss.
-func (s *Server) readThrough(ctx context.Context, key string) ([]byte, string, error) {
+// readFirstOriginal tries candidate keys for an original in order and
+// returns the first that resolves, along with that key. Each key tried is
+// counted as the request's candidates_tried, and the key that hit is
+// logged as original_key. When none resolves, the last error is returned.
+func (s *Server) readFirstOriginal(ctx context.Context, keys []string) ([]byte, string, string, error) {
+	stats := accesslog.StatsFromContext(ctx)
 	var data []byte
 	var contentType string
-	err := s.time(ctx, "s3-get", func() error {
+	var err error
+	for _, k := range keys {
+		stats.CountCandidate()
+		data, contentType, err = s.readOriginal(ctx, k)
+		if err == nil {
+			stats.SetOriginalKey(k)
+			return data, contentType, k, nil
+		}
+	}
+	return nil, "", "", err
+}
+
+// readThrough reads key from the cache, falls back to the origin when the
+// cache misses or fails, and copies the object into the cache after a clean
+// miss. fromOrigin reports whether the bytes came from the origin.
+func (s *Server) readThrough(ctx context.Context, key string) (data []byte, contentType string, fromOrigin bool, err error) {
+	err = s.time(ctx, "s3-get", func() error {
 		var e error
 		data, contentType, e = s.cacheClient.Get(ctx, key)
 		return e
 	})
 	if err == nil {
-		return data, contentType, nil
+		return data, contentType, false, nil
 	}
 
 	cacheMiss := isNotFoundErr(err)
@@ -95,12 +137,12 @@ func (s *Server) readThrough(ctx context.Context, key string) ([]byte, string, e
 		return e
 	})
 	if originErr != nil {
-		return nil, "", originErr
+		return nil, "", false, originErr
 	}
 	if cacheMiss {
 		s.backfill(key, data, contentType)
 	}
-	return data, contentType, nil
+	return data, contentType, true, nil
 }
 
 // readsThroughToOrigin reports whether a read from readClient should fall

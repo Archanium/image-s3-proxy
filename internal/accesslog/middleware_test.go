@@ -407,3 +407,60 @@ func keysOfBool(m map[string]bool) []string {
 	}
 	return out
 }
+
+// --- request stats (where the time went) ---
+
+func TestMiddleware_StatsPopulatedFromContext(t *testing.T) {
+	_, buf, mw := newMiddlewareTest(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		st := StatsFromContext(r.Context())
+		st.CountS3Get(S3GetNotFound)
+		st.CountS3Get(S3GetNotFound)
+		st.CountS3Get(S3GetOK)
+		st.CountS3Get(S3GetError)
+		st.AddS3Retries(3)
+		st.CountCandidate()
+		st.CountCandidate()
+		st.SetOriginalKey("13/catalog/products/images/a.jpg")
+		st.SetVariantHit(VariantHitMiss)
+		_, _ = w.Write([]byte("ok"))
+	}), "bucket")
+
+	mw.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/k.jpg", nil))
+
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(bytes.TrimRight(buf.Bytes(), "\n"), &raw); err != nil {
+		t.Fatalf("invalid JSON: %v", err)
+	}
+	want := map[string]string{
+		"s3_get_count":     `4`,
+		"s3_get_notfound":  `2`,
+		"s3_get_err":       `1`,
+		"s3_retries":       `3`,
+		"candidates_tried": `2`,
+		"original_key":     `"13/catalog/products/images/a.jpg"`,
+		"variant_hit":      `"miss"`,
+	}
+	for k, v := range want {
+		if got := string(raw[k]); got != v {
+			t.Errorf("%s = %s, want %s", k, got, v)
+		}
+	}
+}
+
+func TestMiddleware_StatsFieldsPresentWhenNothingRecorded(t *testing.T) {
+	_, buf, mw := newMiddlewareTest(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+	}), "bucket")
+
+	mw.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("POST", "/_/worker/trigger", nil))
+
+	line := buf.String()
+	for _, frag := range []string{
+		`"s3_get_count":0`, `"s3_get_notfound":0`, `"s3_get_err":0`, `"s3_retries":0`,
+		`"candidates_tried":0`, `"original_key":""`, `"variant_hit":""`,
+	} {
+		if !bytes.Contains([]byte(line), []byte(frag)) {
+			t.Errorf("expected %s in emitted line; got:\n%s", frag, line)
+		}
+	}
+}

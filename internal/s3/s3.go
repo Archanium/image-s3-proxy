@@ -8,12 +8,16 @@ import (
 	"io"
 	"log"
 	"strings"
+	"sync/atomic"
+
+	"image-proxy/internal/accesslog"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go/middleware"
 )
 
 type s3API interface {
@@ -62,7 +66,7 @@ func NewClient(ctx context.Context, bucket, region, accessKey, secretKey, endpoi
 	log.Printf("Initialized S3 client for bucket: %s, region: %s", bucket, region)
 
 	return &Client{
-		client: s3.NewFromConfig(cfg),
+		client: s3.NewFromConfig(cfg, withAttemptCounter),
 		bucket: bucket,
 	}, nil
 }
@@ -121,52 +125,97 @@ func (c *Client) Exists(ctx context.Context, key string) (bool, error) {
 	return true, nil
 }
 
+// Get reads key. When the object is missing and a fallback client is set,
+// it tries the fallback under the full key and then under the key with its
+// first path segment (the client id) stripped; an object found there is
+// copied back into this bucket.
+//
+// Every GetObject call is counted in the request's accesslog.Stats, and
+// the fallback reads and the copy back are timed as their own phases
+// (s3-get-fallback, s3-get-fallback-stripped, s3-put-fallback), so they
+// are carved out of whichever phase the caller wrapped Get in.
 func (c *Client) Get(ctx context.Context, key string) ([]byte, string, error) {
 	log.Printf("Fetching from S3: bucket=%s, key=%s", c.bucket, key)
-	output, err := c.client.GetObject(ctx, &s3.GetObjectInput{
+	data, contentType, err := c.getObject(ctx, key)
+	if err == nil {
+		return data, contentType, nil
+	}
+	if !isNotFound(err) || c.fallbackClient == nil {
+		if !isNotFound(err) {
+			log.Printf("Failed to get object from S3: %v", err)
+		}
+		return nil, "", err
+	}
+
+	timings := accesslog.TimingsFromContext(ctx)
+	log.Printf("Not found in primary bucket %s, trying fallback bucket %s", c.bucket, c.fallbackClient.bucket)
+	fallbackErr := timings.Track("s3-get-fallback", func() error {
+		var e error
+		data, contentType, e = c.fallbackClient.Get(ctx, key)
+		return e
+	})
+
+	// If not found in fallback with original key, try stripping the first prefix (clientId)
+	if isNotFound(fallbackErr) {
+		if parts := strings.SplitN(key, "/", 2); len(parts) > 1 {
+			log.Printf("Not found in fallback bucket %s with original key, trying stripped key: %s", c.fallbackClient.bucket, parts[1])
+			fallbackErr = timings.Track("s3-get-fallback-stripped", func() error {
+				var e error
+				data, contentType, e = c.fallbackClient.Get(ctx, parts[1])
+				return e
+			})
+		}
+	}
+
+	if fallbackErr != nil {
+		return nil, "", fallbackErr
+	}
+	log.Printf("Found in fallback bucket, moving to primary bucket: %s", key)
+	// Save it back to the primary bucket for future requests.
+	// Failure here is logged but not propagated — the client
+	// still gets the bytes we already have.
+	if putErr := timings.Track("s3-put-fallback", func() error {
+		return c.Put(ctx, key, data, contentType)
+	}); putErr != nil {
+		log.Printf("Warning: Failed to move object to primary bucket %s: %v", c.bucket, putErr)
+	}
+	return data, contentType, nil
+}
+
+// getObject makes one GetObject call against this client's bucket only,
+// and records the call, its outcome and its SDK retries in the request's
+// accesslog.Stats.
+func (c *Client) getObject(ctx context.Context, key string) ([]byte, string, error) {
+	stats := accesslog.StatsFromContext(ctx)
+	var attempts int32
+	output, err := c.client.GetObject(withAttemptCount(ctx, &attempts), &s3.GetObjectInput{
 		Bucket: aws.String(c.bucket),
 		Key:    aws.String(key),
 	})
+	if n := atomic.LoadInt32(&attempts); n > 1 {
+		stats.AddS3Retries(int(n) - 1)
+	}
 	if err != nil {
-		if isNotFound(err) && c.fallbackClient != nil {
-			log.Printf("Not found in primary bucket %s, trying fallback bucket %s", c.bucket, c.fallbackClient.bucket)
-			data, contentType, fallbackErr := c.fallbackClient.Get(ctx, key)
-
-			// If not found in fallback with original key, try stripping the first prefix (clientId)
-			if isNotFound(fallbackErr) {
-				if parts := strings.SplitN(key, "/", 2); len(parts) > 1 {
-					log.Printf("Not found in fallback bucket %s with original key, trying stripped key: %s", c.fallbackClient.bucket, parts[1])
-					data, contentType, fallbackErr = c.fallbackClient.Get(ctx, parts[1])
-				}
-			}
-
-			if fallbackErr == nil {
-				log.Printf("Found in fallback bucket, moving to primary bucket: %s", key)
-				// Save it back to the primary bucket for future requests.
-				// Failure here is logged but not propagated — the client
-				// still gets the bytes we already have.
-				if putErr := c.Put(ctx, key, data, contentType); putErr != nil {
-					log.Printf("Warning: Failed to move object to primary bucket %s: %v", c.bucket, putErr)
-				}
-				return data, contentType, nil
-			}
-			return nil, "", fallbackErr
+		if isNotFound(err) {
+			stats.CountS3Get(accesslog.S3GetNotFound)
+		} else {
+			stats.CountS3Get(accesslog.S3GetError)
 		}
-		log.Printf("Failed to get object from S3: %v", err)
 		return nil, "", err
 	}
 	defer output.Body.Close()
 
 	data, err := io.ReadAll(output.Body)
 	if err != nil {
+		stats.CountS3Get(accesslog.S3GetError)
 		return nil, "", err
 	}
+	stats.CountS3Get(accesslog.S3GetOK)
 
 	contentType := ""
 	if output.ContentType != nil {
 		contentType = *output.ContentType
 	}
-
 	return data, contentType, nil
 }
 
@@ -179,4 +228,28 @@ func (c *Client) Put(ctx context.Context, key string, data []byte, contentType s
 		ContentType: aws.String(contentType),
 	})
 	return err
+}
+
+// attemptCountKey carries a per-call attempt counter through the SDK's
+// middleware stack.
+type attemptCountKey struct{}
+
+func withAttemptCount(ctx context.Context, n *int32) context.Context {
+	return context.WithValue(ctx, attemptCountKey{}, n)
+}
+
+// withAttemptCounter adds a middleware right after the SDK's retry
+// middleware, so it runs once per attempt. It bumps the counter the
+// caller put in the context (see getObject); calls without a counter are
+// left alone.
+func withAttemptCounter(o *s3.Options) {
+	o.APIOptions = append(o.APIOptions, func(stack *middleware.Stack) error {
+		return stack.Finalize.Insert(middleware.FinalizeMiddlewareFunc("ImageProxyAttemptCounter",
+			func(ctx context.Context, in middleware.FinalizeInput, next middleware.FinalizeHandler) (middleware.FinalizeOutput, middleware.Metadata, error) {
+				if n, ok := ctx.Value(attemptCountKey{}).(*int32); ok {
+					atomic.AddInt32(n, 1)
+				}
+				return next.HandleFinalize(ctx, in)
+			}), "Retry", middleware.After)
+	})
 }

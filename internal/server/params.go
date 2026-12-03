@@ -116,15 +116,7 @@ func (s *Server) handleParams(w http.ResponseWriter, r *http.Request, key string
 	// Originals live where the upstream catalog system writes them, so this
 	// is an origin-client read and inherits the fallback-bucket lazy
 	// migration for free.
-	var data []byte
-	var contentType string
-	var getErr error
-	for _, k := range src.candidates {
-		data, contentType, getErr = s.readOriginal(ctx, k)
-		if getErr == nil {
-			break
-		}
-	}
+	data, contentType, _, getErr := s.readFirstOriginal(ctx, src.candidates)
 	if getErr != nil {
 		log.Printf("param route: original not found after trying keys: %v", src.candidates)
 		s.httpError(w, "Original not found", http.StatusNotFound)

@@ -395,19 +395,9 @@ func (s *Server) handleResize(w http.ResponseWriter, r *http.Request, key string
 
 	// Fetch original from S3 (origin client only — originals live where
 	// the upstream catalog system writes them).
-	var data []byte
-	var err error
-
 	// Try multiple possible locations for the original image
 	keysToTry := originCandidateKeys(clientId, folder, path, format)
-
-	for _, k := range keysToTry {
-		data, _, err = s.readOriginal(ctx, k)
-		if err == nil {
-			break
-		}
-	}
-
+	data, _, _, err := s.readFirstOriginal(ctx, keysToTry)
 	if err != nil {
 		log.Printf("Original not found after trying keys: %v", keysToTry)
 		s.httpError(w, "Original not found", http.StatusNotFound)
@@ -450,7 +440,7 @@ func (s *Server) handleFile(w http.ResponseWriter, r *http.Request, key string, 
 	clientId := groups["clientId"]
 	originalKey := clientId + "/files/" + fileId + "/" + path
 
-	data, contentType, err := s.readOriginal(ctx, originalKey)
+	data, contentType, _, err := s.readFirstOriginal(ctx, []string{originalKey})
 	if err != nil {
 		s.httpError(w, "File not found", http.StatusNotFound)
 		return
@@ -591,6 +581,10 @@ func (s *Server) handleWorkerTrigger(w http.ResponseWriter, r *http.Request) {
 	}
 
 	req := worker.BatchRequest{
+		// The access-log middleware has already set the request's
+		// correlation id on the response; reuse it so the batch's log
+		// line can be joined to this request's.
+		BatchID:  w.Header().Get("X-Request-ID"),
 		ClientID: payload.ClientID,
 		Version:  version,
 		Images:   payload.Images,

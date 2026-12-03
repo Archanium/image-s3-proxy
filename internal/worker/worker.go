@@ -2,10 +2,15 @@ package worker
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"image-proxy/internal/types"
+	"io"
 	"log"
+	"math"
+	"os"
 	"path/filepath"
+	"time"
 )
 
 type Worker struct {
@@ -15,6 +20,15 @@ type Worker struct {
 	sizes          [][]int
 	format         string
 	forceOverwrite bool
+
+	// batchLog receives one JSON line per batch (see batchLogEntry).
+	// Defaults to stdout, next to the access log.
+	batchLog *log.Logger
+}
+
+// SetBatchLog redirects the per-batch JSON log line. Used by tests.
+func (w *Worker) SetBatchLog(out io.Writer) {
+	w.batchLog = log.New(out, "", 0)
 }
 
 var DefaultSizes = [][]int{
@@ -38,6 +52,7 @@ func NewWorker(s3Client types.S3Client, destS3Client types.S3Client, resizer typ
 		sizes:          sizes,
 		format:         format,
 		forceOverwrite: forceOverwrite,
+		batchLog:       log.New(os.Stdout, "", 0),
 	}
 }
 
@@ -49,6 +64,9 @@ func NewWorker(s3Client types.S3Client, destS3Client types.S3Client, resizer typ
 // entry in the resizer's supported set, ClientID non-empty, Images
 // non-empty).
 type BatchRequest struct {
+	// BatchID ties the batch's log line to the trigger request's access
+	// log line (the server passes the request's correlation id).
+	BatchID  string
 	ClientID string
 	Version  int
 	Images   []string
@@ -82,11 +100,18 @@ func (w *Worker) ProcessBatch(ctx context.Context, req BatchRequest) error {
 		req.ClientID, req.Version, len(req.Images), len(effectiveSizes), len(req.Formats),
 		len(req.Images)*len(effectiveSizes)*len(req.Formats))
 
+	st := &batchStats{start: time.Now()}
 	for _, origKey := range req.Images {
 		log.Printf("Worker: processing image: %s", origKey)
-		data, _, err := w.s3Client.Get(ctx, origKey)
+		var data []byte
+		err := st.track(&st.s3Get, func() error {
+			var e error
+			data, _, e = w.s3Client.Get(ctx, origKey)
+			return e
+		})
 		if err != nil {
 			log.Printf("Worker: failed to get original %s: %v — skipping image", origKey, err)
+			st.imagesFailed++
 			continue
 		}
 		origFilename := filepath.Base(origKey)
@@ -96,18 +121,88 @@ func (w *Worker) ProcessBatch(ctx context.Context, req BatchRequest) error {
 			height := size[1]
 
 			for _, format := range req.Formats {
-				w.processOutput(ctx, data, origFilename, req.ClientID, req.Version, width, height, format)
+				w.processOutput(ctx, st, data, origFilename, req.ClientID, req.Version, width, height, format)
 			}
 		}
 	}
 
+	w.logBatch(req, len(req.Images)*len(effectiveSizes)*len(req.Formats), st)
 	return nil
+}
+
+// batchStats accumulates where one batch spent its time. A batch runs on
+// one goroutine, so no locking.
+type batchStats struct {
+	start                                time.Time
+	resize, s3Get, s3Head, s3Put         time.Duration
+	imagesFailed                         int
+	outputsSaved, outputsSkipped, failed int
+}
+
+func (b *batchStats) track(into *time.Duration, fn func() error) error {
+	start := time.Now()
+	err := fn()
+	*into += time.Since(start)
+	return err
+}
+
+// batchLogEntry is the JSON line logged once per batch. type=worker sets
+// it apart from the access log lines on the same stream. images and
+// outputs are what the batch asked for; the *_failed, outputs_saved and
+// outputs_skipped counters say what became of them.
+type batchLogEntry struct {
+	Timestamp      string  `json:"@timestamp"`
+	Type           string  `json:"type"`
+	BatchID        string  `json:"batch_id"`
+	ClientID       string  `json:"client_id"`
+	Version        int     `json:"version"`
+	Images         int     `json:"images"`
+	ImagesFailed   int     `json:"images_failed"`
+	Outputs        int     `json:"outputs"`
+	OutputsSaved   int     `json:"outputs_saved"`
+	OutputsSkipped int     `json:"outputs_skipped"`
+	OutputsFailed  int     `json:"outputs_failed"`
+	ResizeS        float64 `json:"resize_s"`
+	S3GetS         float64 `json:"s3_get_s"`
+	S3HeadS        float64 `json:"s3_head_s"`
+	S3PutS         float64 `json:"s3_put_s"`
+	DurationS      float64 `json:"duration_s"`
+}
+
+func (w *Worker) logBatch(req BatchRequest, outputs int, st *batchStats) {
+	b, err := json.Marshal(batchLogEntry{
+		Timestamp:      st.start.UTC().Format(time.RFC3339Nano),
+		Type:           "worker",
+		BatchID:        req.BatchID,
+		ClientID:       req.ClientID,
+		Version:        req.Version,
+		Images:         len(req.Images),
+		ImagesFailed:   st.imagesFailed,
+		Outputs:        outputs,
+		OutputsSaved:   st.outputsSaved,
+		OutputsSkipped: st.outputsSkipped,
+		OutputsFailed:  st.failed,
+		ResizeS:        seconds(st.resize),
+		S3GetS:         seconds(st.s3Get),
+		S3HeadS:        seconds(st.s3Head),
+		S3PutS:         seconds(st.s3Put),
+		DurationS:      seconds(time.Since(st.start)),
+	})
+	if err != nil {
+		log.Printf("Worker: failed to marshal batch log line: %v", err)
+		return
+	}
+	w.batchLog.Println(string(b))
+}
+
+func seconds(d time.Duration) float64 {
+	return math.Round(d.Seconds()*1000) / 1000
 }
 
 // processOutput is the per-(image, size, format) leaf: resize, build key,
 // skip-existing check, dual-write. Failures are logged and absorbed —
 // callers continue with the next output regardless.
-func (w *Worker) processOutput(ctx context.Context, data []byte, origFilename, clientID string, version, width, height int, format string) {
+func (w *Worker) processOutput(ctx context.Context, st *batchStats, data []byte, origFilename, clientID string, version, width, height int, format string) {
 	opts := types.ImageOptions{
 		Width:      width,
 		Height:     height,
@@ -117,9 +212,16 @@ func (w *Worker) processOutput(ctx context.Context, data []byte, origFilename, c
 		IsAnimated: true,
 	}
 
-	resizedData, contentType, err := w.resizer.Resize(data, opts)
+	var resizedData []byte
+	var contentType string
+	err := st.track(&st.resize, func() error {
+		var e error
+		resizedData, contentType, e = w.resizer.Resize(data, opts)
+		return e
+	})
 	if err != nil {
 		log.Printf("Worker: resize %s @ %dx%d.%s failed: %v", origFilename, width, height, format, err)
+		st.failed++
 		return
 	}
 
@@ -136,22 +238,33 @@ func (w *Worker) processOutput(ctx context.Context, data []byte, origFilename, c
 		checkClient = w.destS3Client
 	}
 	if !w.forceOverwrite {
-		exists, err := checkClient.Exists(ctx, thumbKey)
+		var exists bool
+		err := st.track(&st.s3Head, func() error {
+			var e error
+			exists, e = checkClient.Exists(ctx, thumbKey)
+			return e
+		})
 		if err == nil && exists {
 			log.Printf("Worker: %s already exists, skipping", thumbKey)
+			st.outputsSkipped++
 			return
 		}
 	}
 
 	// Dual-write when origin and dest are distinct (split mode); otherwise
 	// a single write. Per-side failures are logged but never abort.
-	if err := w.s3Client.Put(ctx, thumbKey, resizedData, contentType); err != nil {
+	if err := st.track(&st.s3Put, func() error {
+		return w.s3Client.Put(ctx, thumbKey, resizedData, contentType)
+	}); err != nil {
 		log.Printf("Worker: failed to save %s to origin: %v", thumbKey, err)
 	}
 	if w.destS3Client != nil && w.destS3Client != w.s3Client {
-		if err := w.destS3Client.Put(ctx, thumbKey, resizedData, contentType); err != nil {
+		if err := st.track(&st.s3Put, func() error {
+			return w.destS3Client.Put(ctx, thumbKey, resizedData, contentType)
+		}); err != nil {
 			log.Printf("Worker: failed to save %s to cache: %v", thumbKey, err)
 		}
 	}
+	st.outputsSaved++
 	log.Printf("Worker: saved %s", thumbKey)
 }

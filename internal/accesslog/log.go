@@ -25,6 +25,26 @@ type Entry struct {
 	Response  EntryResponse      `json:"response"`
 	Upstream  EntryUpstream      `json:"upstream"`
 	Timings   map[string]float64 `json:"timings"`
+
+	// The fields below explain where a request's time went. They come
+	// after every pre-existing key so log queries written against the
+	// older shape keep working. All of them are present on every line,
+	// zero or empty when the request did not touch S3.
+	//
+	// S3GetCount counts every S3 GetObject call the request made, across
+	// the cache, origin and legacy fallback buckets; S3GetNotFound and
+	// S3GetErr count the ones that answered "no such key" or failed.
+	// S3Retries counts SDK retry attempts beyond each call's first.
+	// CandidatesTried is how many candidate keys were tried for the
+	// original, and OriginalKey the one that hit (empty when none did).
+	// VariantHit is "r2" (cache bucket), "origin" or "miss".
+	S3GetCount      int    `json:"s3_get_count"`
+	S3GetNotFound   int    `json:"s3_get_notfound"`
+	S3GetErr        int    `json:"s3_get_err"`
+	S3Retries       int    `json:"s3_retries"`
+	CandidatesTried int    `json:"candidates_tried"`
+	OriginalKey     string `json:"original_key"`
+	VariantHit      string `json:"variant_hit"`
 }
 
 // EntryExtra carries the per-request correlation identifier.

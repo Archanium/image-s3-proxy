@@ -27,7 +27,8 @@ func Middleware(next http.Handler, logger *Logger, upstreamHost string) http.Han
 		w.Header().Set("X-Request-ID", correlationID)
 
 		t := NewTimings()
-		ctx := WithTimings(r.Context(), t)
+		st := NewStats()
+		ctx := WithStats(WithTimings(r.Context(), t), st)
 		rr := newResponseRecorder(w, t)
 		next.ServeHTTP(rr, r.WithContext(ctx))
 
@@ -43,6 +44,7 @@ func Middleware(next http.Handler, logger *Logger, upstreamHost string) http.Han
 			timings[name] = round3(d.Seconds())
 		}
 
+		stats := st.Snapshot()
 		entry := &Entry{
 			Timestamp: FormatTimestamp(start),
 			Extra:     EntryExtra{CorrelationID: correlationID},
@@ -74,7 +76,14 @@ func Middleware(next http.Handler, logger *Logger, upstreamHost string) http.Han
 				Version:      "",
 				Preloading:   "",
 			},
-			Timings: timings,
+			Timings:         timings,
+			S3GetCount:      stats.S3GetCount,
+			S3GetNotFound:   stats.S3GetNotFound,
+			S3GetErr:        stats.S3GetErr,
+			S3Retries:       stats.S3Retries,
+			CandidatesTried: stats.CandidatesTried,
+			OriginalKey:     stats.OriginalKey,
+			VariantHit:      stats.VariantHit,
 		}
 		logger.Emit(entry)
 	})
