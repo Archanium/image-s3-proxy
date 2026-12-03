@@ -38,6 +38,9 @@ type Entry struct {
 	// CandidatesTried is how many candidate keys were tried for the
 	// original, and OriginalKey the one that hit (empty when none did).
 	// VariantHit is "r2" (cache bucket), "origin" or "miss".
+	// NegativeHit is true when the request was answered from the negative
+	// cache of missing images; FlightShared when it waited for another
+	// request's identical resize (its S3 counters are then zero).
 	S3GetCount      int    `json:"s3_get_count"`
 	S3GetNotFound   int    `json:"s3_get_notfound"`
 	S3GetErr        int    `json:"s3_get_err"`
@@ -45,6 +48,8 @@ type Entry struct {
 	CandidatesTried int    `json:"candidates_tried"`
 	OriginalKey     string `json:"original_key"`
 	VariantHit      string `json:"variant_hit"`
+	NegativeHit     bool   `json:"negative_hit"`
+	FlightShared    bool   `json:"flight_shared"`
 }
 
 // EntryExtra carries the per-request correlation identifier.

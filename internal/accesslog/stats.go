@@ -46,6 +46,8 @@ type Stats struct {
 	candidatesTried int
 	originalKey     string
 	variantHit      string
+	negativeHit     bool
+	flightShared    bool
 }
 
 // NewStats returns an empty Stats.
@@ -111,6 +113,29 @@ func (s *Stats) SetVariantHit(v string) {
 	s.variantHit = v
 }
 
+// SetNegativeHit records that the request was answered from the negative
+// cache (a recently seen missing image) without asking S3.
+func (s *Stats) SetNegativeHit() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.negativeHit = true
+}
+
+// SetFlightShared records that the request waited for another request's
+// identical resize instead of running its own. Its S3 counters are then
+// zero; the request that ran the resize carries them.
+func (s *Stats) SetFlightShared() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.flightShared = true
+}
+
 // StatsSnapshot is a copy of the counters, safe to read without locking.
 type StatsSnapshot struct {
 	S3GetCount      int
@@ -120,6 +145,8 @@ type StatsSnapshot struct {
 	CandidatesTried int
 	OriginalKey     string
 	VariantHit      string
+	NegativeHit     bool
+	FlightShared    bool
 }
 
 // Snapshot returns a copy of the current counters.
@@ -137,6 +164,8 @@ func (s *Stats) Snapshot() StatsSnapshot {
 		CandidatesTried: s.candidatesTried,
 		OriginalKey:     s.originalKey,
 		VariantHit:      s.variantHit,
+		NegativeHit:     s.negativeHit,
+		FlightShared:    s.flightShared,
 	}
 }
 

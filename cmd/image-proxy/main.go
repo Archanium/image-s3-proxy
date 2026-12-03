@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"image-proxy/internal/accesslog"
+	"image-proxy/internal/negcache"
 	"image-proxy/internal/resizer"
 	"image-proxy/internal/s3"
 	"image-proxy/internal/server"
@@ -13,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"time"
 )
 
 func main() {
@@ -79,11 +81,21 @@ func main() {
 		log.Printf("CACHE_BUCKET is set but CACHE_MODE is off — cache client will not be constructed")
 	}
 
+	// S3_TIMEOUT caps every S3 call, SDK retries included. Without it a
+	// hanging endpoint held a request for minutes.
+	s3Timeout := envDuration("S3_TIMEOUT", 5*time.Second)
+	// S3_BODY_TIMEOUT caps reading a response body separately, so a large
+	// original is not cut off by the short call timeout.
+	s3BodyTimeout := envDuration("S3_BODY_TIMEOUT", 30*time.Second)
+	log.Printf("S3 call timeout: %s, body read timeout: %s", s3Timeout, s3BodyTimeout)
+
 	ctx := context.Background()
 	originClient, err := s3.NewClient(ctx, bucket, region, accessKey, secretKey, endpoint)
 	if err != nil {
 		log.Fatalf("Failed to initialize S3 client: %v", err)
 	}
+	originClient.SetTimeout(s3Timeout)
+	originClient.SetBodyTimeout(s3BodyTimeout)
 
 	// Optional fallback client for legacy-bucket migration on the origin
 	// side. The cache client never carries a fallback (a cache miss is
@@ -103,6 +115,8 @@ func main() {
 		if err != nil {
 			log.Printf("Warning: Failed to initialize fallback S3 client: %v", err)
 		} else {
+			fallbackClient.SetTimeout(s3Timeout)
+			fallbackClient.SetBodyTimeout(s3BodyTimeout)
 			originClient.SetFallback(fallbackClient)
 		}
 	}
@@ -125,6 +139,8 @@ func main() {
 		if err != nil {
 			log.Fatalf("Failed to initialize cache S3 client: %v", err)
 		}
+		built.SetTimeout(s3Timeout)
+		built.SetBodyTimeout(s3BodyTimeout)
 		cacheClient = built
 	}
 
@@ -133,6 +149,26 @@ func main() {
 	defer imgResizer.Shutdown()
 
 	srv := server.NewServerWithMode(originClient, cacheClient, mode, imgResizer, sizes, format)
+
+	// Negative cache: a missing original is remembered for
+	// NEGATIVE_CACHE_TTL (0 disables), so a repeated 404 costs no S3 calls.
+	negTTL := envDuration("NEGATIVE_CACHE_TTL", 10*time.Minute)
+	negSize := envInt("NEGATIVE_CACHE_SIZE", 10000)
+	if neg := negcache.New(negSize, negTTL); neg != nil {
+		srv.SetNegativeCache(neg)
+		log.Printf("negative cache: ENABLED (ttl %s, %d keys)", negTTL, negSize)
+	} else {
+		log.Printf("negative cache: DISABLED")
+	}
+
+	// Only the first candidate key for an original reads through to the
+	// legacy fallback bucket unless FALLBACK_ALL_CANDIDATES=true.
+	if os.Getenv("FALLBACK_ALL_CANDIDATES") == "true" {
+		srv.SetFallbackAllCandidates(true)
+		log.Printf("legacy fallback: every candidate key")
+	}
+
+	srv.SetNotFoundMaxAge(envInt("NOT_FOUND_MAX_AGE", server.DefaultNotFoundMaxAge))
 
 	// Optional bearer-token auth on POST /_/worker/trigger. When the env
 	// var is unset or empty, the trigger endpoint stays unauthenticated
@@ -208,4 +244,35 @@ func main() {
 	if err := http.ListenAndServe(":"+port, handler); err != nil {
 		log.Fatalf("Server failed: %v", err)
 	}
+}
+
+// envDuration reads a Go duration ("5s", "10m") from name, or def when
+// unset. A bare number is taken as seconds. An invalid value is fatal, so
+// a typo cannot silently disable a safeguard.
+func envDuration(name string, def time.Duration) time.Duration {
+	v := os.Getenv(name)
+	if v == "" {
+		return def
+	}
+	if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+		return time.Duration(n) * time.Second
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d < 0 {
+		log.Fatalf("%s must be a duration such as 5s or 10m, got %q", name, v)
+	}
+	return d
+}
+
+// envInt reads a non-negative integer from name, or def when unset.
+func envInt(name string, def int) int {
+	v := os.Getenv(name)
+	if v == "" {
+		return def
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 {
+		log.Fatalf("%s must be a non-negative integer, got %q", name, v)
+	}
+	return n
 }
